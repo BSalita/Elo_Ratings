@@ -1328,6 +1328,18 @@ def _standardize_detail(detail: pl.DataFrame, pop_mean: float | None, pop_sd: fl
     return detail
 
 
+def _player_id_is(df: pl.DataFrame, column: str, player_id: str) -> pl.Expr:
+    """column == player_id in the column's own type (the Elo parquets store ids as integers).
+
+    Comparing an integer column with the request's string raised "cannot compare string
+    with numeric type"; casting the column instead would copy it on every request.
+    """
+    player_id = player_id.strip()
+    if df.schema[column].is_integer():
+        return pl.col(column) == int(player_id) if player_id.isdigit() else pl.lit(False)
+    return pl.col(column) == player_id
+
+
 def _build_player_detail(df: pl.DataFrame, player_id: str, elo_rating_type: str) -> pl.DataFrame:
     elo_columns = get_elo_column_names(elo_rating_type)
     frames: list[pl.DataFrame] = []
@@ -1371,7 +1383,7 @@ def _build_player_detail(df: pl.DataFrame, player_id: str, elo_rating_type: str)
         # Match leaderboard SQL: only boards with a usable Elo contribute to Sessions.
         frames.append(
             df.filter(
-                (pl.col(f"Player_ID_{pos}") == player_id)
+                _player_id_is(df, f"Player_ID_{pos}", player_id)
                 & pl.col(elo_col).is_not_null()
                 & (~pl.col(elo_col).is_nan())
             ).select(cols_to_select)
@@ -1416,8 +1428,8 @@ def _build_pair_detail(df: pl.DataFrame, pair_ids: str, elo_rating_type: str) ->
         # to Sessions (avoids Session History counting more sessions than the grid).
         side_df = df.filter(
             (
-                ((pl.col(id1_col) == player_a) & (pl.col(id2_col) == player_b))
-                | ((pl.col(id1_col) == player_b) & (pl.col(id2_col) == player_a))
+                (_player_id_is(df, id1_col, player_a) & _player_id_is(df, id2_col, player_b))
+                | (_player_id_is(df, id1_col, player_b) & _player_id_is(df, id2_col, player_a))
             )
             & pl.col(pair_elo_col).is_not_null()
             & (~pl.col(pair_elo_col).is_nan())
