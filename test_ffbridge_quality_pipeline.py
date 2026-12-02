@@ -427,6 +427,61 @@ class FFBridgeQualityPipelineTests(unittest.TestCase):
         self.assertEqual(frame.height, 2)
         self.assertEqual(unmapped, 2)
 
+    def test_score_rows_without_a_board_are_skipped(self) -> None:
+        # Shape of a session 271197 board-29 row as FFBridge sent it (ids made
+        # up; names and avatars left out): every table's board 29 and 30 came with
+        # "board": null, which used to reject the whole session.
+        no_board = {
+            "board": None,
+            "boardNumber": 29,
+            "contract": "4H",
+            "convertedScore": -300,
+            "declarer": "S",
+            "doubleTop": 0,
+            "ewNote": 82.77,
+            "ewScore": "300",
+            "id": 900001,
+            "lead": "D5",
+            "lineup": {
+                "eastPlayer": {"id": 11, "migrationId": 1011},
+                "id": 900002,
+                "northPlayer": {"id": 12, "migrationId": 1012},
+                "room": None,
+                "segment": {
+                    "game": {
+                        "awayTeam": {"id": 21, "orientation": "NS", "section": "A", "startTableNumber": 11},
+                        "homeTeam": {"id": 22, "orientation": "EW", "section": "A", "startTableNumber": 7},
+                        "id": 900003,
+                        "section": "A",
+                        "tableNumber": "7",
+                    },
+                    "id": 900004,
+                },
+                "southPlayer": {"id": 13, "migrationId": 1013},
+                "westPlayer": {"id": 14, "migrationId": 1014},
+            },
+            "movie": None,
+            "nsNote": 17.23,
+            "nsScore": "",
+            "result": "-3",
+            "tricks": None,
+        }
+        scores = [self._score(500, 7, "=", {"id": 4}), no_board]
+        with mock.patch("builtins.print") as printed:
+            frame, _unmapped = flatten_team_scores("271197", scores, {})
+        self.assertEqual(frame["play_id"].to_list(), ["500"])
+        self.assertIn(
+            "skipped 1 score rows with no board from FFBridge (boards 29)",
+            printed.call_args.args[0],
+        )
+
+        with self.assertRaisesRegex(NoQualityRowsError, "contain no board rows"):
+            flatten_team_scores("271197", [no_board], {})
+        with self.assertRaisesRegex(ValueError, "Malformed score row"):
+            flatten_team_scores("271197", [{**no_board, "lineup": None}], {})
+        with self.assertRaisesRegex(ValueError, "Malformed score row"):
+            flatten_team_scores("271197", [{**no_board, "board": [1]}], {})
+
     def test_duplicate_endpoint_copies_are_collapsed(self) -> None:
         duplicated = pl.concat([_quality_input().head(1), _quality_input().head(1)])
         normalized = normalize_quality_frame(duplicated, session_dates=_dates())

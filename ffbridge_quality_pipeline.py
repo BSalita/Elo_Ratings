@@ -1338,10 +1338,19 @@ def flatten_team_scores(
     seen_play_ids: dict[str, dict[str, Any]] = {}
     seen_play_contents: set[str] = set()
     copies = 0
+    no_board_numbers: list[Any] = []
     seat_person = _import_ffbridge_lib().lancelot_seat_person
     for score in scores:
         board = score.get("board")
         lineup = score.get("lineup")
+        if board is None and isinstance(lineup, Mapping):
+            # FFBridge sends "board": null (no deal, board id or frequencies)
+            # for boards it has no deal for, at every table: session 271197
+            # boards 29-30, 288686 boards 26-36, 304773 boards 28-33. These
+            # plays cannot be checked against a deal (prepare_raw_session
+            # drops deal-less rows anyway), so skip them and keep the session.
+            no_board_numbers.append(score.get("boardNumber"))
+            continue
         if not isinstance(board, Mapping) or not isinstance(lineup, Mapping):
             raise ValueError(f"Malformed score row in session {session_id}")
         play_id = _clean_identifier(score.get("id"))
@@ -1466,6 +1475,13 @@ def flatten_team_scores(
             seen_play_contents.add(content)
         rows.append(row)
         unmapped += sum(value is None for value in players.values())
+    if no_board_numbers:
+        boards = sorted({str(number) for number in no_board_numbers}, key=lambda b: (len(b), b))
+        print(
+            f"[ffbridge-quality] session {session_id}: skipped {len(no_board_numbers)} "
+            f"score rows with no board from FFBridge (boards {', '.join(boards)})",
+            flush=True,
+        )
     if not rows:
         raise NoQualityRowsError(
             f"Raw session {session_id} score files contain no board rows"
