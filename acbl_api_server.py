@@ -484,6 +484,7 @@ _SQL_FORBIDDEN = re.compile(
     re.IGNORECASE,
 )
 MAX_ACBL_SQL_ROWS = 10000
+ACBL_RECENT_BOARD_RESULTS = r"e:/bridge/data/acbl/recent/board_results.parquet"
 _ACBL_FAVORITES: dict | None = None
 _ACBL_CLONE_CACHE: dict[tuple, pl.DataFrame] = {}
 # (parquet mtime, rating type, Elo type, filters) -> (statistics, per-metric status)
@@ -959,6 +960,16 @@ def _get_db_connection() -> duckdb.DuckDBPyConnection:
             # Spill is a safety net; if the temp dir can't be created we still
             # run with the in-memory cap (queries just can't exceed it).
             pass
+        # Caller SQL runs on this connection (acbl_elo_sql). Table functions in a subquery
+        # (read_text, read_csv, glob, read_parquet('...')) are not statements, so _SQL_FORBIDDEN
+        # does not stop them (audit 2026-12-03 S1). Every table here is a registered Arrow
+        # table; the only file view is the recent club games parquet. Spill still works.
+        recent = str(ACBL_RECENT_BOARD_RESULTS).replace("'", "''")
+        con.execute(f"SET allowed_paths=['{recent}']")
+        con.execute("SET autoinstall_known_extensions=false")
+        con.execute("SET autoload_known_extensions=false")
+        con.execute("SET enable_external_access=false")
+        con.execute("SET lock_configuration=true")
         _DB_CON = con
     return _DB_CON
 
@@ -2241,9 +2252,7 @@ def acbl_sql(
                 club_or_tournament=club_or_tournament,
             )
             if club_or_tournament == "club":
-                recent_games = pathlib.Path(
-                    r"e:/bridge/data/acbl/recent/board_results.parquet"
-                )
+                recent_games = pathlib.Path(ACBL_RECENT_BOARD_RESULTS)
                 if recent_games.is_file():
                     recent_sql = str(recent_games).replace("'", "''")
                     con.execute(
