@@ -241,3 +241,17 @@ class SelectionAndScaleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_incomplete_event_needs_ranks_and_the_ranked_field():
+    from elo_brill import incomplete_event
+    standings = [{"display_name": n, "final_rank": i + 1} for i, n in enumerate(["Ann", "Bob", "Brill", "BEN"])]
+    full = [{"Player_Name": n, "Player_ID": pid} for n, pid in
+            [("Ann", "H:1"), ("Bob", "H:2"), ("Brill", "R:Brill"), ("BEN", "R:BEN")]]
+    assert incomplete_event(full, standings) is None
+    # 2026-12-01: only the signed-in user's rows were readable
+    assert incomplete_event(full[:1], standings) == "board rows for 1 of 4 ranked entrants"
+    # closed, but Brill has not ranked the field yet
+    assert incomplete_event(full, [{**s, "final_rank": None} for s in standings]) == "no final ranks yet"
+    # an unfinished entrant without a rank is not required
+    assert incomplete_event(full, standings + [{"display_name": "Robo", "final_rank": None}]) is None

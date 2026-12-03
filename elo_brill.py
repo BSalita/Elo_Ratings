@@ -255,6 +255,23 @@ _ROW_SCHEMA = {
 }
 
 
+def incomplete_event(rows: Sequence[Dict[str, Any]], standings: Sequence[Dict[str, Any]]) -> Optional[str]:
+    """Why an event's rows are not final yet, or None when they are.
+
+    Final means Brill has ranked the field and every ranked entrant has board rows.
+    Entrants without a final rank (unfinished entries) are not required.
+    """
+    ranked = [s for s in standings if s.get("final_rank") is not None]
+    if not ranked:
+        return "no final ranks yet"
+    have = {row["Player_Name"] for row in rows} | {row["Player_ID"] for row in rows}
+    absent = [s.get("display_name") for s in ranked
+              if s.get("display_name") not in have and f"R:{s.get('display_name')}" not in have]
+    if len(absent) > len(ranked) // 2:
+        return f"board rows for {len(ranked) - len(absent)} of {len(ranked)} ranked entrants"
+    return None
+
+
 def list_closed_tournaments() -> List[Dict[str, Any]]:
     """Every closed field event on the site, oldest first."""
     client, _ = _brill_modules()
@@ -311,11 +328,19 @@ def fetch_board_rows(
             "challenge_id": f"eq.{challenge_id}",
             "order": "board_number.asc",
         })
-        found = tournament_board_rows(tournament, results, standings.get(tournament["id"], []), brill_pbn)
-        if found:
-            rows.extend(found)
-        else:
+        event_standings = standings.get(tournament["id"], [])
+        found = tournament_board_rows(tournament, results, event_standings, brill_pbn)
+        if not found:
             skipped[tournament["id"]] = "no board results"
+            continue
+        missing = incomplete_event(found, event_standings)
+        if missing:
+            # Brill can close an event before its field's results and final ranks are readable
+            # (2026-12-01: four events were saved with the signed-in user's row only). Leave the
+            # event unbuilt and unskipped, so the next refresh fetches it again.
+            print(f"event {tournament['id']} ({tournament.get('name')}) not saved yet: {missing}", flush=True)
+            continue
+        rows.extend(found)
     return pl.DataFrame(rows, schema=_ROW_SCHEMA), skipped
 
 
