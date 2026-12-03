@@ -484,6 +484,8 @@ _SQL_FORBIDDEN = re.compile(
     re.IGNORECASE,
 )
 MAX_ACBL_SQL_ROWS = 10000
+# A player search ranks this many rows before filtering (every ranked player or pair).
+IDENTITY_SEARCH_TOP_N = 10_000_000
 ACBL_RECENT_BOARD_RESULTS = r"e:/bridge/data/acbl/recent/board_results.parquet"
 _ACBL_FAVORITES: dict | None = None
 _ACBL_CLONE_CACHE: dict[tuple, pl.DataFrame] = {}
@@ -1997,6 +1999,18 @@ def acbl_report(
         try:
             t_parse_start = time.perf_counter()
             _reject_club_platinum(club_or_tournament, platinum_events)
+            # A player search (name, number, masterpoints band) filters after the leaderboard SQL,
+            # which ends in the skill gate and LIMIT top_n: rank the whole field first, as FFBridge
+            # does (audit 2026-12-03 R2: a real player came back with no rows).
+            identity_search = any(
+                str(value or "").strip() not in ("", "All")
+                for value in (player_name, player_number, masterpoints_range)
+            )
+            output_top_n = top_n
+            if identity_search:
+                top_n = IDENTITY_SEARCH_TOP_N
+                if min_skill_z is None:
+                    min_skill_z = SKILL_GATE_DISABLED
             if min_skill_z is None:
                 min_skill_z = default_min_skill_z(club_or_tournament)
             effective_date_from = date_from or (
@@ -2113,6 +2127,8 @@ def acbl_report(
                 player_number=player_number,
                 masterpoints_range=masterpoints_range,
             )
+            if identity_search:
+                result_df = result_df.head(output_top_n)
             t_xover_end = time.perf_counter()
 
             t_serialize_start = time.perf_counter()
