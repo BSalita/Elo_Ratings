@@ -38,6 +38,7 @@ from streamlitlib.streamlitlib import (
 )
 
 import elo_brill
+from elo_faq import FAQ_LINK, faq_requested, render_faq_page, render_rank_note
 from elo_common import (
     ASSISTANT_LOGO_URL,
     LEADERBOARD_PAGE_SIZE,
@@ -327,6 +328,7 @@ def _sidebar(event_types: List[str]) -> Dict[str, Any]:
         )
         st.caption(f"Build:{st.session_state.app_datetime}")
         st.markdown("[What is Elo Rating?](https://en.wikipedia.org/wiki/Elo_rating_system)")
+        st.markdown(f"[FAQ: questions players ask]({FAQ_LINK})")
         st.markdown(f"[Brill Bridge Challenge]({SITE_URL})")
 
         ranking = st.radio(
@@ -342,11 +344,11 @@ def _sidebar(event_types: List[str]) -> Dict[str, Any]:
             st.session_state.brill_event_type = elo_brill.ALL_EVENTS
         event_choice = st.selectbox(
             "Filter by Event", event_options, key="brill_event_type",
-            help="Use only the events of one daily series. Elo is replayed over those events alone.",
+            help=f"Use only the events of one daily series. Elo is replayed over those events alone ([why ranks differ]({FAQ_LINK})).",
         )
         scoring = st.radio(
             "Scoring", list(SCORING_OPTIONS), key="brill_scoring", horizontal=True,
-            help="Use only matchpoint events or only IMP events. Elo is replayed over those events alone.",
+            help=f"Use only matchpoint events or only IMP events. Elo is replayed over those events alone ([why ranks differ]({FAQ_LINK})).",
         )
         name_filter = st.text_input("Player name", key="brill_name_filter", placeholder="Part of a name")
         date_range = st.selectbox(
@@ -390,6 +392,10 @@ def main() -> None:
     init_url_params_to_state(st, BRILL_URL_PARAMS)
     apply_app_theme(st)
     widen_scrollbars()
+    if faq_requested(st):
+        render_faq_page(st, "brill", "Brill Elo Ratings")
+        render_app_footer(st, source_line=f"Data sourced from Brill Bridge Challenge ({SITE_URL})", diagnostics_lines=[])
+        return
 
     refresh_warning = _refresh_dataset()
     metadata = elo_brill.read_metadata()
@@ -443,6 +449,7 @@ def main() -> None:
     st.markdown("<br>", unsafe_allow_html=True)
 
     st.markdown(f"### {RANKING_TITLES[ranking]} (Min. {choices['min_games']} games)")
+    render_rank_note(st)
     if choices["date_range"] != "All time":
         st.caption(f"Date range: {choices['date_range']} (from {date_from})")
     st.caption(

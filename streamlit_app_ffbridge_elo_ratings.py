@@ -72,6 +72,7 @@ from st_aggrid import (
 
 # Import common Elo utilities (shared with ACBL app)
 from foresight import FORESIGHT_CHECKBOX_HELP, foresight_caption
+from elo_faq import FAQ_LINK, faq_requested, render_faq_page, render_rank_note
 from elo_common import (
     DEFAULT_ELO,
     K_FACTOR,
@@ -2981,7 +2982,11 @@ def main():
     # Apply common theme
     apply_app_theme(st)
     widen_scrollbars()
-    
+    if faq_requested(st):
+        render_faq_page(st, "ffbridge", "FFBridge Elo Ratings")
+        render_app_footer(st, source_line="Data sourced from FFBridge published results", diagnostics_lines=[])
+        return
+
     # -------------------------------
     # Sidebar Controls
     # -------------------------------
@@ -2998,6 +3003,7 @@ def main():
         )
         st.sidebar.caption(f"Build:{st.session_state.app_datetime}")
         st.sidebar.markdown("[What is Elo Rating?](https://en.wikipedia.org/wiki/Elo_rating_system)")
+        st.sidebar.markdown(f"[FAQ: questions players ask]({FAQ_LINK})")
 
         st.radio(
             "Elo Based On",
@@ -3466,6 +3472,7 @@ def _load_main_content(
     metric_m4 = m4.empty()
     lb_entity = "Players" if rating_type == "Players" else "Pairs"
     st.markdown(f"### Top {top_n} {lb_entity} (Min. {min_games} games)")
+    render_rank_note(st)
     _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4)
 
     # PDF Export

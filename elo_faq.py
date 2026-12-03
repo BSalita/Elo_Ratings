@@ -1,0 +1,250 @@
+"""Frequently asked questions for the Elo apps (Brill, ACBL, FFBridge).
+
+Each app shows the FAQ as its own page (?page=faq), linked from the sidebar, plus a short
+"Why might my rank differ?" box above its rankings (the user, 2026-12-03). The questions
+are written the way players ask them; the answers are plain, short and true for each app.
+
+    from elo_faq import faq_requested, render_faq_page, render_rank_note, FAQ_LINK
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Tuple
+
+FAQ_LINK = "?page=faq"
+BACK_LINK = "./"
+
+# (section title, [(anchor, question, answer markdown)])
+Section = Tuple[str, List[Tuple[str, str, str]]]
+
+_SCALE_ANSWER = (
+    "Ratings use a chess-style scale: **1500** is an average established player and every "
+    "**400** points is a large step. A player rated 400 above another is expected to score about "
+    "ten times as well head to head. The **Title** bands follow chess (IM from 2400, GM from 2500)."
+)
+
+_COMMON_RATING: List[Tuple[str, str, str]] = [
+    ("what-is-elo", "What is an Elo rating, and what does my number mean?",
+     "An Elo rating measures how well you score against the strength of the players you meet. "
+     + _SCALE_ANSWER),
+    ("how-calculated", "How is my rating calculated?",
+     "Events are replayed in date order. After each one, your rating moves by how your result "
+     "compared with what was expected against that field's ratings. A good result against a strong "
+     "field gains more than the same result against a weak one."),
+    ("dropped-above-50", "Why did my rating drop even though I scored above 50%?",
+     "Because more than that was expected of you: either the field was weaker than you, or your "
+     "rating was already high. Elo compares your result with the expected result, not with 50%."),
+    ("new-player-swings", "Why does a new player's rating swing so much?",
+     "With only a few events, each one carries a lot of weight and luck has not averaged out yet. "
+     "Ratings settle after a few dozen boards or sessions, which is why the rankings have a "
+     "**Minimum Games** setting."),
+]
+
+_RANK_DIFFERS_GENERIC = (
+    "Several things, usually together:\n\n"
+    "- **Elo is not an average.** It depends on **who** you played and **when**. Doing well against "
+    "strong fields counts more, and recent results count more than old ones. A player with the best "
+    "average percentage need not have the highest rating.\n"
+    "- **One event is one result; a rating is the whole history.** Winning an event says you had "
+    "the best day. The rating says how strong you have been across all your events, so the winner "
+    "of a single event is often not the top-rated player.\n"
+    "- **Consistency across everything beats a peak in one place.** A player who is second-best in "
+    "every series can top the combined list ahead of specialists who each win one series.\n"
+    "- **Fewer events, more noise.** A view built from a small part of the results has fewer events "
+    "per player, so luck plays a bigger part and ranks move around more.\n"
+    "- **Ranks are among the players listed.** Changing the minimum games, the player filters or "
+    "the date range changes who is listed, and so everyone's rank."
+)
+
+_BRILL: List[Section] = [
+    ("Ratings", _COMMON_RATING + [
+        ("imp-as-mp", "Why do IMP events count by matchpoint percentage?",
+         "Every board is scored as a matchpoint percentage against the other tables, so IMP and "
+         "matchpoint events land on one common scale. **Avg_IMP** is shown as well for IMP results."),
+        ("elo-raw", "What is Elo_Raw?",
+         "The rating before it is put on the common scale. Compare players with **Elo**."),
+    ]),
+    ("Rankings and filters", [
+        ("rank-differs", "Why can I be top-rated overall but not in a single series or scoring (or the reverse)?",
+         "Choosing an event series, a scoring (MP or IMP) or a date range does **not** filter the "
+         "overall rating: it **replays a separate rating** from those events alone, which never sees "
+         "the others. The scale is fixed, so 1700 means the same in every view, but the ratings "
+         "themselves come from different results.\n\n" + _RANK_DIFFERS_GENERIC),
+        ("min-games", "Why does my rank change when I change Minimum Games?",
+         "Players with fewer events than the minimum are left out, and everyone below them moves up."),
+        ("vs-leaderboard", "Why do the numbers differ from the Brill leaderboard (brill.7nt.info)?",
+         "They measure different things. The leaderboard ranks by **average result per board**, with "
+         "IMP and matchpoint events in separate tables. This app ranks by **Elo**, pooled across both. "
+         "Event counts can also differ a little: this app counts entries that did not finish an event, "
+         "and the EBU Sunday event of 2026-08-15."),
+        ("skill-rankings", "What do the Declarer, Defender, Opening Lead and Par rankings measure?",
+         "Each compares a player's results with double dummy (perfect play with all hands seen): "
+         "tricks taken as declarer, tricks held as defender, the tricks an opening lead gives up, and "
+         "how often the auction reaches the par contract. They measure one phase of the game, not "
+         "overall strength."),
+        ("wins", "What does Wins count?",
+         "Events where Brill's own site ranked the player first."),
+    ]),
+    ("Data", [
+        ("source", "Where does the data come from, and how often is it updated?",
+         "From Brill Bridge Challenge (brill.aalborgdata.dk), checked every hour. Only closed events "
+         "are included, and an event is saved only once Brill has published its field and final ranks."),
+        ("missing", "Why is an event, a board or a player missing?",
+         "Events with no readable board results are skipped. A player who played no board of the "
+         "selected events does not appear. If something looks wrong, tell us (see the footer)."),
+        ("privacy", "Is my account information published?",
+         "No. Humans are identified by a short code made from their account, never by the account "
+         "id itself."),
+        ("name-change", "I changed my display name. Do I lose my history?",
+         "No. Your history follows your account, not your name."),
+    ]),
+    ("Robots and Morty", [
+        ("robots", "Why are robots rated alongside people?",
+         "Every entrant, human or robot, sits South beside three Brill robots and plays the same "
+         "boards, so all of them can be compared directly. The **Players** filter shows humans only, "
+         "robots only, or both."),
+        ("morty", "What is MortyAI?",
+         "Our own bidding and play engine, entered as a robot since 2026-11-19. Its rating here counts "
+         "only the tables it really played."),
+        ("official", "Is this official?",
+         "No. It is an unofficial ratings playground built from Brill's published results."),
+    ]),
+]
+
+_ACBL: List[Section] = [
+    ("Ratings", _COMMON_RATING + [
+        ("start-rating", "Where does a new player's first rating come from?",
+         "From their ACBL masterpoints at the time, so a newcomer with many masterpoints starts higher "
+         "than a beginner. After that, only results move the rating."),
+        ("club-vs-tournament", "Why do I have different club and tournament ratings?",
+         "They are separate ratings from separate results. Club games and tournaments have different "
+         "fields and different stakes, so mixing them would blur both."),
+        ("players-vs-pairs", "What is the difference between Players and Pairs?",
+         "**Players** rates each person from all partnerships. **Pairs** rates a partnership from the "
+         "sessions the two played together."),
+        ("statistic", "What do Latest, Avg and Max mean?",
+         "How each player's rating history becomes one number: **Latest** is the rating after the most "
+         "recent session (what most rating systems publish), **Avg** averages the rating over all "
+         "boards, **Max** is the highest ever reached."),
+    ]),
+    ("Rankings and filters", [
+        ("rank-differs", "Why can I be top-rated in one view but not in another?",
+         "Some settings choose **which games count** (Event type, Strata, Platinum events only, Game "
+         "type), others only choose **who is listed** (Masterpoints range, Minimum sessions, player "
+         "search, Skill gate). And the headline number itself depends on Latest, Avg or Max.\n\n"
+         + _RANK_DIFFERS_GENERIC),
+        ("shrinkage", "What is the Shrinkage prior?",
+         "It pulls the ratings of players with few sessions toward the middle, so a short lucky run "
+         "does not put someone at the top. Higher values pull harder; 0 turns it off."),
+        ("skill-gate", "Why is a strong-looking player missing when Skill gate is on?",
+         "The skill gate hides players whose card play and bidding, measured against double dummy "
+         "and par, do not support their Elo, for example ratings inflated in a small local field. "
+         "Uncheck it to see the raw list."),
+        ("strata", "What do Strata and Masterpoints Range do?",
+         "**Strata** chooses which games count, by the event's masterpoint limit (Open is the "
+         "unlimited top flight). **Masterpoints Range** lists only players whose own holdings are in "
+         "that range."),
+    ]),
+    ("Data", [
+        ("source", "Where does the data come from?",
+         "From ACBL club and tournament results, with the deals scored by double dummy. Recent "
+         "games appear after the regular data refresh."),
+        ("missing", "Why is a game or a player missing?",
+         "Games without usable hand records or results are left out, and players below the minimum "
+         "sessions are not listed. If something looks wrong, tell us (see the footer)."),
+        ("official", "Is this an official ACBL rating?",
+         "No. It is an unofficial ratings playground built from published results."),
+    ]),
+]
+
+_FFBRIDGE: List[Section] = [
+    ("Ratings", _COMMON_RATING + [
+        ("scratch-handicap", "What is the difference between Scratch and Handicap?",
+         "**Scratch** uses the raw percentage. **Handicap** uses the percentage after the handicap "
+         "the tournament applies. Each gives its own rating."),
+        ("players-vs-pairs", "What is the difference between Players and Pairs?",
+         "**Players** rates each person from all partnerships. **Pairs** rates a partnership from the "
+         "tournaments the two played together."),
+    ]),
+    ("Rankings and filters", [
+        ("rank-differs", "Why can I be top-rated overall but not for one tournament series or club?",
+         "Filtering by series, club or date range changes which results and which players are shown, "
+         "so the list and its ranks change with it.\n\n" + _RANK_DIFFERS_GENERIC),
+        ("shrinkage", "What is the Shrinkage prior?",
+         "It pulls the ratings of players with few sessions toward the middle, so a short lucky run "
+         "does not put someone at the top. Higher values pull harder; 0 turns it off."),
+        ("season", "Why does the date range mention July 1?",
+         "The FFBridge season runs from July 1 to May 31, and official ratings change each July 1."),
+    ]),
+    ("Data", [
+        ("source", "Where does the data come from?",
+         "From FFBridge's published tournament results (Lancelot). New tournaments appear after the "
+         "regular refresh."),
+        ("missing", "Why is a tournament or a player missing?",
+         "Tournaments without usable results are left out, and players below the minimum games are "
+         "not listed. If something looks wrong, tell us (see the footer)."),
+        ("official", "Is this an official FFBridge rating?",
+         "No. It is an unofficial ratings playground built from published results."),
+    ]),
+]
+
+_REPO = "https://github.com/BSalita/Elo_Ratings"
+_REPRODUCE = {
+    "brill": (
+        f"All the code is open source in [BSalita/Elo_Ratings]({_REPO}). `build_brill_elo_parquets.py` "
+        "fetches the closed events from Brill and builds the dataset; `elo_brill.py` scores the boards "
+        "and replays the ratings; `elo_common.py` holds the Elo formula. Fetching needs your own Brill "
+        "account. To check one player by hand, open their row: the event history shows the rating "
+        "before and after each event."
+    ),
+    "acbl": (
+        f"The app's code is open source in [BSalita/Elo_Ratings]({_REPO}), and the ratings are built by "
+        "`acbl_elo_ratings_create.py` in [BSalita/acbl-pipeline](https://github.com/BSalita/acbl-pipeline). "
+        "You need the ACBL results and hand records yourself. To check one player by hand, open their "
+        "row: the session history shows the rating before and after each session."
+    ),
+    "ffbridge": (
+        f"All the code is open source in [BSalita/Elo_Ratings]({_REPO}): the FFBridge app fetches the "
+        "published results and replays the ratings, and `elo_common.py` holds the Elo formula. To check "
+        "one player by hand, open their row: the tournament history shows the rating before and after "
+        "each tournament."
+    ),
+}
+
+for _app, _sections in (("brill", _BRILL), ("acbl", _ACBL), ("ffbridge", _FFBRIDGE)):
+    _sections.append(("Reproducing the ratings", [
+        ("reproduce", "How can I reproduce these Elo ratings myself?", _REPRODUCE[_app]),
+    ]))
+
+_SECTIONS: Dict[str, List[Section]] = {"brill": _BRILL, "acbl": _ACBL, "ffbridge": _FFBRIDGE}
+
+_RANK_NOTE = (
+    "**Why might a rank differ from what you expect?** Elo is not an average: it weighs who you "
+    "played and when, and filters can rebuild the rating from fewer events. "
+    f"[Read the FAQ]({FAQ_LINK})."
+)
+
+
+def faq_sections(app: str) -> List[Section]:
+    """The FAQ of one app ('brill', 'acbl' or 'ffbridge')."""
+    return _SECTIONS[app]
+
+
+def faq_requested(st_module) -> bool:
+    return st_module.query_params.get("page") == "faq"
+
+
+def render_faq_page(st_module, app: str, app_title: str) -> None:
+    """The whole FAQ page: a heading, a link back, one expander per question."""
+    st_module.markdown(f"## {app_title}: Frequently Asked Questions")
+    st_module.markdown(f"[← Back to the rankings]({BACK_LINK})")
+    for title, items in faq_sections(app):
+        st_module.markdown(f"### {title}")
+        for _anchor, question, answer in items:
+            with st_module.expander(question):
+                st_module.markdown(answer)
+
+
+def render_rank_note(st_module) -> None:
+    """The short box above the rankings."""
+    st_module.info(_RANK_NOTE)

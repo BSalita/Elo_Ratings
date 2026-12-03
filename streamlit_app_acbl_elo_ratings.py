@@ -58,6 +58,7 @@ from streamlitlib.streamlitlib import (
 # Import common Elo utilities (shared with FFBridge app)
 from acbl_strata import STRATA_DEFAULT, STRATA_OPTIONS
 from foresight import FORESIGHT_CHECKBOX_HELP, foresight_caption
+from elo_faq import FAQ_LINK, faq_requested, render_faq_page, render_rank_note
 from elo_common import (
     ASSISTANT_LOGO_URL,
     SKILL_GATE_DISABLED,
@@ -1209,6 +1210,7 @@ def _acbl_report_panel() -> None:
         # Display results with paginated AgGrid (page size = LEADERBOARD_PAGE_SIZE)
         if 'table_df' in locals():
             st.markdown(f"### 📊 Query Results ({len(table_df)} rows)")
+            render_rank_note(st)
             # Standardize on Polars for filtering; convert to pandas only right before AgGrid
             work_df = table_df
             try:
@@ -1565,7 +1567,11 @@ def main():
     # Apply common dark green/gold theme (shared with FFBridge app)
     apply_app_theme(st)
     widen_scrollbars()
-    
+    if faq_requested(st):
+        render_faq_page(st, "acbl", "ACBL Elo Ratings")
+        render_app_footer(st, source_line="Data sourced from ACBL club and tournament results", diagnostics_lines=[])
+        return
+
     # Styled header
     st.markdown(f"""
         <div style="text-align: center; padding: 0 0 1rem 0; margin-top: -2rem;">
@@ -1622,6 +1628,7 @@ def main():
         )
         st.sidebar.caption(f"Build:{st.session_state.app_datetime}")
         st.sidebar.markdown("🔗 [What is Elo Rating?](https://en.wikipedia.org/wiki/Elo_rating_system)")
+        st.sidebar.markdown(f"❓ [FAQ: questions players ask]({FAQ_LINK})")
         club_or_tournament = st.radio(
             "Event type",
             options=["Club", "Tournament"],
