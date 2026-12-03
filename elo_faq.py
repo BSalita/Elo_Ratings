@@ -77,11 +77,21 @@ _BRILL: List[Section] = [
          "IMP and matchpoint events in separate tables. This app ranks by **Elo**, pooled across both. "
          "Event counts can also differ a little: this app counts entries that did not finish an event, "
          "and the EBU Sunday event of 2026-08-15."),
-        ("skill-rankings", "What do the Declarer, Defender, Opening Lead and Par rankings measure?",
+        ("skill-rankings", "What do the Declarer, Defender, Bidding, Opening Lead and Par rankings measure?",
          "Each compares a player's results with double dummy (perfect play with all hands seen): "
-         "tricks taken as declarer, tricks held as defender, the tricks an opening lead gives up, and "
-         "how often the auction reaches the par contract. They measure one phase of the game, not "
-         "overall strength."),
+         "tricks taken as declarer, tricks held as defender, the contract reached against the other "
+         "tables' contracts, the tricks an opening lead gives up, and how often the auction reaches "
+         "the par contract. They measure one phase of the game, not overall strength."),
+        ("bidding", "How is the Bidding ranking worked out?",
+         "On every board, the final contract at your table is scored as if both sides then played "
+         "double dummy, with any double or redouble included. That score is compared with every other "
+         "table's contract on the board, scored the same way, as cross-IMPs (Bid_IMP_Avg, the ranking) "
+         "and as a matchpoint percentage (Bid_Pct). Because every table's play is replaced by double "
+         "dummy, a well-played or badly defended hand does not count; what is left is the auction. "
+         "Field_Contract_Rate_Pct is how often you reached the board's most common contract. Two "
+         "caveats: double dummy is not real play, so a contract that needs a guess counts as made or "
+         "down with certainty; and your partner and opponents are Brill robots, whose calls are part "
+         "of every auction."),
         ("wins", "What does Wins count?",
          "Events where Brill's own site ranked the player first."),
     ]),

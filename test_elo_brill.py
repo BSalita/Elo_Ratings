@@ -27,9 +27,20 @@ def _board_rows(scores: dict[str, list[int]], tournament_id: str = "t1", event_t
                 "DD_Lead_Cost": 0 if score > 0 else 2, "Lead_Is_DD_Best": score > 0,
                 "Is_Par_Contract": score > 0, "Is_Par_Suit": True, "Is_Par_Score": score >= 100,
                 "Par_Diff_NS": score - 100, "Sacrifice_Opportunity": False, "Is_Sacrifice": False,
+                # 1NT by the declarer: made when the score is positive, one down otherwise.
+                "BidLvl": 1, "BidSuit": "N", "Dbl": "", "Vul": "None", "DD_Tricks": 7 if score > 0 else 6,
             })
     frame = pl.DataFrame(rows, schema_overrides={"Site_Rank": pl.Int32})
-    return elo_brill.add_field_scores(frame)
+    return elo_brill.add_bidding_scores(elo_brill.add_field_scores(frame))
+
+
+def _contract_rows(tables: list[tuple[str, int | None, str | None, str, int | None, str]], vul: str = "None") -> pl.DataFrame:
+    """One board: (player, level, strain, declarer, double-dummy tricks, double) per table."""
+    return pl.DataFrame([
+        {"tournament_id": "t1", "Board": 1, "Player_ID": player, "BidLvl": level, "BidSuit": strain,
+         "Declarer_Direction": declarer or None, "DD_Tricks": tricks, "Dbl": dbl, "Vul": vul}
+        for player, level, strain, declarer, tricks, dbl in tables
+    ], schema_overrides={"BidLvl": pl.Int32, "DD_Tricks": pl.Int32})
 
 
 class IdentityTests(unittest.TestCase):
@@ -50,6 +61,49 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(elo_brill.event_type("Daily MP — 2026-11-13"), "Daily MP")
         self.assertEqual(elo_brill.event_type("Daily IMP - strongest hand — 2026-11-13"), "Daily IMP - strongest hand")
         self.assertEqual(elo_brill.event_type("EBU Sunday"), "EBU Sunday")
+
+
+class BiddingScoreTests(unittest.TestCase):
+    def test_contract_score_follows_the_laws(self) -> None:
+        cases = [
+            ((4, "S", 10, False, ""), 420), ((4, "S", 11, True, ""), 650), ((3, "N", 9, False, ""), 400),
+            ((2, "S", 9, False, ""), 140), ((1, "N", 7, False, ""), 90), ((5, "C", 11, True, ""), 600),
+            ((6, "H", 12, False, ""), 980), ((7, "N", 13, True, ""), 2220),
+            ((4, "S", 9, False, ""), -50), ((4, "S", 7, True, ""), -300),
+            ((2, "H", 8, False, "X"), 470), ((2, "H", 9, True, "X"), 870), ((1, "N", 7, False, "XX"), 560),
+            ((1, "N", 8, False, "XX"), 760),
+            ((4, "S", 7, False, "X"), -500), ((4, "S", 6, False, "X"), -800), ((4, "S", 7, True, "X"), -800),
+            ((3, "N", 7, False, "XX"), -600), ((3, "N", 6, False, "XX"), -1000),
+        ]
+        for args, score in cases:
+            self.assertEqual(elo_brill.contract_score(*args), score, args)
+
+    def test_contracts_are_compared_double_dummy_with_the_other_tables(self) -> None:
+        frame = elo_brill.add_bidding_scores(_contract_rows([
+            ("H:game", 4, "S", "S", 10, ""),      # +420
+            ("H:part", 2, "S", "S", 10, ""),      # +170
+            ("H:part2", 2, "S", "N", 10, ""),     # +170
+            ("H:sac", 5, "D", "E", 9, "X"),       # East two down doubled, NS +300
+            ("H:pass", None, None, "", None, ""),  # 0
+        ]))
+        got = {r["Player_ID"]: r for r in frame.iter_rows(named=True)}
+        self.assertEqual({p: r["Bid_Score_NS"] for p, r in got.items()},
+                         {"H:game": 420, "H:part": 170, "H:part2": 170, "H:sac": 300, "H:pass": 0})
+        # 420 v 170, 170, 300, 0 = 6, 6, 3, 9 IMPs.
+        self.assertEqual(got["H:game"]["Bid_IMP_NS"], 6.0)
+        self.assertEqual(got["H:game"]["Bid_Pct_NS"], 100.0)
+        self.assertEqual(got["H:part"]["Bid_Pct_NS"], 37.5)
+        self.assertAlmostEqual(float(frame["Bid_IMP_NS"].sum()), 0.0)
+        # 2S by North and by South is the same contract: the most common one.
+        self.assertEqual({p for p, r in got.items() if r["Is_Field_Contract"]}, {"H:part", "H:part2"})
+
+    def test_bidding_ranking_orders_by_bid_imps(self) -> None:
+        boards = _board_rows({"H:a": [100, 100], "H:b": [-50, 100], "H:c": [-50, -50]})
+        sessions = elo_brill.rate_sessions(elo_brill.session_table(boards))
+        table = elo_brill.order_for_ranking(elo_brill.leaderboard(boards, sessions, (DEFAULT_ELO, 1.0)), "Bidding")
+        self.assertEqual(table.columns[:6], ["Bidding_Rank", "Player_Name", "Type", "Bid_IMP_Avg", "Bid_Pct", "Field_Contract_Rate_Pct"])
+        self.assertEqual(table["Player_Name"].to_list(), ["a", "b", "c"])
+        self.assertEqual(table["Bidding_Rank"].to_list(), [1, 2, 3])
 
 
 class FieldScoreTests(unittest.TestCase):

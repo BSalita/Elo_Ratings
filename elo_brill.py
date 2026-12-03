@@ -9,6 +9,7 @@ Data path
   brill_client (postmortem-brill)   signed-in reads of the site's database
   fetch_new_tournaments()           closed events not built yet -> board rows
   augment_boards()                  double dummy, par, lead cost, matchpoints, cross-IMPs
+  add_bidding_scores()              contracts scored double dummy against the other tables (at load)
   boards/{tournament_id}.parquet    one fragment per event (the cache)
   brill_boards.parquet              all fragments, one row per entrant per board
   brill_sessions.parquet            one row per entrant per event, with Elo
@@ -436,6 +437,98 @@ def add_field_scores(df: pl.DataFrame) -> pl.DataFrame:
     return df.join(imps, on=[*board, "Player_ID"], how="left", validate="1:1")
 
 
+def contract_score(level: int, strain: str, tricks: int, vulnerable: bool, dbl: str = "") -> int:
+    """Duplicate score for the declaring side of a contract that took tricks."""
+    multiplier = {"": 1, "X": 2, "XX": 4}[dbl]
+    result = tricks - level - 6
+    if result < 0:
+        down = -result
+        if not dbl:
+            return -down * (100 if vulnerable else 50)
+        if vulnerable:
+            penalty = 200 + 300 * (down - 1)
+        else:
+            penalty = 100 + 200 * min(down - 1, 2) + 300 * max(down - 3, 0)
+        return -penalty * multiplier // 2
+    per_trick = 20 if strain in "CD" else 30
+    trick_score = (per_trick * level + (10 if strain == "N" else 0)) * multiplier
+    if trick_score >= 100:
+        score = trick_score + (500 if vulnerable else 300)
+    else:
+        score = trick_score + 50
+    if level == 6:
+        score += 750 if vulnerable else 500
+    elif level == 7:
+        score += 1500 if vulnerable else 1000
+    if dbl:
+        score += 50 * multiplier // 2
+        score += result * (200 if vulnerable else 100) * multiplier // 2
+    else:
+        score += result * per_trick
+    return score
+
+
+def add_bidding_scores(boards: pl.DataFrame) -> pl.DataFrame:
+    """Score each table's final contract double dummy, as bid (its double
+    included), and compare it with the other tables of the board.
+
+    Bid_Score_NS is that score from the entrant's (North-South) side,
+    Bid_Pct_NS its matchpoint percentage and Bid_IMP_NS its cross-IMPs against
+    the other tables' contracts, also played double dummy, so the play and the
+    defense drop out and what is left is the auction. Is_Field_Contract says
+    whether the table reached the board's most common contract (level, strain
+    and declaring side; ties all count).
+    """
+    vulnerable = (
+        pl.when(pl.col("Declarer_Direction").is_in(["N", "S"])).then(pl.col("Vul").is_in(["N_S", "Both"]))
+        .otherwise(pl.col("Vul").is_in(["E_W", "Both"]))
+    )
+    declarer_score = pl.struct(
+        "BidLvl", "BidSuit", "DD_Tricks", vulnerable.alias("_vul"), "Dbl",
+    ).map_elements(
+        lambda r: None if r["BidLvl"] is None else contract_score(
+            r["BidLvl"], r["BidSuit"], r["DD_Tricks"], r["_vul"], r["Dbl"] or ""),
+        return_dtype=pl.Int32,
+    )
+    declaring_side = (
+        pl.when(pl.col("Declarer_Direction").is_in(["N", "S"])).then(pl.lit("NS"))
+        .when(pl.col("Declarer_Direction").is_in(["E", "W"])).then(pl.lit("EW"))
+        .otherwise(pl.lit(""))
+    )
+    board = ["tournament_id", "Board"]
+    tables = pl.len().over(board)
+    contract_key = pl.concat_str(
+        pl.col("BidLvl").cast(pl.String).fill_null(""), pl.col("BidSuit").fill_null("Pass"), declaring_side,
+    )
+    df = boards.with_columns(
+        pl.when(pl.col("Declarer_Direction").is_null()).then(0)
+        .when(pl.col("Declarer_Direction").is_in(["N", "S"])).then(declarer_score)
+        .otherwise(-declarer_score)
+        .cast(pl.Int32).alias("Bid_Score_NS"),
+        contract_key.alias("_contract_key"),
+    ).with_columns(
+        pl.when(tables > 1)
+        .then((pl.col("Bid_Score_NS").rank(method="average").over(board) - 1) / (tables - 1) * 100)
+        .otherwise(None)
+        .alias("Bid_Pct_NS"),
+        (pl.len().over(*board, "_contract_key") == pl.len().over(*board, "_contract_key").max().over(board))
+        .alias("Is_Field_Contract"),
+    )
+    imps = (
+        df.group_by(board, maintain_order=True)
+        .agg(pl.col("Player_ID"), pl.col("Bid_Score_NS").alias("_scores"))
+        .with_columns(
+            pl.col("_scores").map_elements(
+                lambda s: cross_imps(np.asarray(s, dtype=np.int64)).tolist(),
+                return_dtype=pl.List(pl.Float64),
+            ).alias("Bid_IMP_NS")
+        )
+        .drop("_scores")
+        .explode("Player_ID", "Bid_IMP_NS")
+    )
+    return df.drop("_contract_key").join(imps, on=[*board, "Player_ID"], how="left", validate="1:1")
+
+
 def augment_boards(rows: pl.DataFrame) -> pl.DataFrame:
     """Add the double-dummy, par, lead and field-comparison columns to board rows."""
     if rows.is_empty():
@@ -650,7 +743,7 @@ def load_dataset() -> Dict[str, Any]:
     if not dataset_exists():
         raise FileNotFoundError(f"No Brill Elo dataset in {CACHE_DIR}. Run build_brill_elo_parquets.py.")
     return {
-        "boards": pl.read_parquet(BOARDS_PATH),
+        "boards": add_bidding_scores(pl.read_parquet(BOARDS_PATH)),
         "sessions": pl.read_parquet(SESSIONS_PATH),
         "metadata": read_metadata(),
     }
@@ -679,6 +772,7 @@ RANKINGS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "Elo": ("Elo_Rank", ()),
     "Declarer": ("Declarer_Rank", ("Declarer_Rank", "DD_Tricks_Diff_Avg", "DD_Tricks_Declared", "Declarer_Pct")),
     "Defender": ("Defender_Rank", ("Defender_Rank", "Defense_Tricks_Diff_Avg", "Boards_Defended", "Defender_Pct")),
+    "Bidding": ("Bidding_Rank", ("Bidding_Rank", "Bid_IMP_Avg", "Bid_Pct", "Field_Contract_Rate_Pct")),
     "Opening Lead": ("Leader_Rank", ("Leader_Rank", "Lead_Cost_Avg", "Lead_Best_Pct", "Leads_Scored")),
     "Par": ("Par_Rank", (
         "Par_Rank", "Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct", "Sacrifice_Rate_Pct",
@@ -689,6 +783,7 @@ LEADERBOARD_COLUMNS = (
     "Declarer_Rank", "DD_Tricks_Diff_Avg", "DD_Tricks_Declared", "Declarer_Pct",
     "Defender_Rank", "Defense_Tricks_Diff_Avg", "Boards_Defended", "Defender_Pct",
     "Leader_Rank", "Lead_Cost_Avg", "Lead_Best_Pct", "Leads_Scored",
+    "Bidding_Rank", "Bid_IMP_Avg", "Bid_Pct", "Field_Contract_Rate_Pct",
     "Par_Rank", "Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct", "Sacrifice_Rate_Pct",
     "Par_Score_Rate_Pct", "Par_Diff_Avg",
     "Last_Played", "Elo_Raw", "Player_ID",
@@ -703,12 +798,18 @@ METRIC_DEFINITIONS = {
     "DD_Tricks_Diff_Avg": "Declarer play: mean of tricks taken minus double-dummy tricks on boards "
                           "the player's side declared (the entrant plays North's contracts too). Higher is better.",
     "Declarer_Pct": "Mean board percentage on boards the player's side declared.",
-    "Defense_Tricks_Diff_Avg": "Defence: mean of double-dummy tricks minus the tricks declarer took, "
+    "Defense_Tricks_Diff_Avg": "Defense: mean of double-dummy tricks minus the tricks declarer took, "
                                "on boards East or West declared. Higher is better. The partner is a robot.",
     "Defender_Pct": "Mean board percentage on boards East or West declared.",
     "Lead_Cost_Avg": "Opening lead: mean tricks given up against the best double-dummy lead, on "
                      "boards East declared (the entrant leads). 0 is best, lower is better.",
     "Lead_Best_Pct": "Share of opening leads that were a best double-dummy lead.",
+    "Bid_IMP_Avg": "Bidding: the final contract is scored double dummy (its double included) and compared "
+                   "with every other table's contract on the board, also played double dummy, as mean "
+                   "cross-IMPs. Play and defense drop out; the partner and opponents are robots. Higher is better.",
+    "Bid_Pct": "Bidding: the same double-dummy contract scores as a matchpoint percentage against the other tables.",
+    "Field_Contract_Rate_Pct": "Share of boards where the table reached the board's most common contract "
+                               "(level, strain and declaring side).",
     "Par_Contract_Rate_Pct": "Share of boards where the final contract, played double dummy, scores at least par for the player.",
     "Par_Suit_Rate_Pct": "Share of the player's side's contracts that are in a par strain.",
     "Sacrifice_Rate_Pct": "Of the contracts declared when par was a sacrifice for the player's side, "
@@ -832,6 +933,9 @@ def leaderboard(
         pl.col("DD_Lead_Cost").filter(leads).cast(pl.Float64).mean().round(3).alias("Lead_Cost_Avg"),
         _pct(pl.col("Lead_Is_DD_Best").filter(leads)).alias("Lead_Best_Pct"),
         pl.col("DD_Lead_Cost").filter(leads).count().cast(pl.Int32).alias("Leads_Scored"),
+        pl.col("Bid_IMP_NS").mean().round(3).alias("Bid_IMP_Avg"),
+        pl.col("Bid_Pct_NS").mean().round(2).alias("Bid_Pct"),
+        _pct(pl.col("Is_Field_Contract")).alias("Field_Contract_Rate_Pct"),
         _pct(pl.col("Is_Par_Contract")).alias("Par_Contract_Rate_Pct"),
         _pct(pl.col("Is_Par_Suit").filter(declares)).alias("Par_Suit_Rate_Pct"),
         _pct(pl.col("Is_Sacrifice").filter(declares & pl.col("Sacrifice_Opportunity"))).alias("Sacrifice_Rate_Pct"),
@@ -850,6 +954,7 @@ def leaderboard(
         _rank("DD_Tricks_Diff_Avg", "Declarer_Rank"),
         _rank("Defense_Tricks_Diff_Avg", "Defender_Rank"),
         _rank("Lead_Cost_Avg", "Leader_Rank", descending=False),
+        _rank("Bid_IMP_Avg", "Bidding_Rank"),
         _rank("Par_Contract_Rate_Pct", "Par_Rank"),
     )
     return table.select(LEADERBOARD_COLUMNS).sort("Elo_Rank", "Player_Name")
@@ -918,6 +1023,7 @@ def player_event_boards(boards: pl.DataFrame, tournament_id: str, player_id: str
             "Board", "Dealer", "Vul", "Contract", pl.col("Declarer_Direction").alias("Declarer"),
             "Tricks", "DD_Tricks", "DD_Tricks_Diff", "Lead", "DD_Lead_Cost",
             "Score_NS", "ParScore_NS", "ParContracts",
-            pl.col("Pct_NS").round(1), pl.col("IMP_NS").round(2), "PBN",
+            pl.col("Pct_NS").round(1), pl.col("IMP_NS").round(2),
+            "Bid_Score_NS", pl.col("Bid_IMP_NS").round(2), "Is_Field_Contract", "PBN",
         )
     )

@@ -70,6 +70,7 @@ RANKING_TITLES = {
     "Elo": "Elo Rankings",
     "Declarer": "Best Declarers",
     "Defender": "Best Defenders",
+    "Bidding": "Best Bidders",
     "Opening Lead": "Best Opening Leaders",
     "Par": "Par Rankings",
 }
@@ -77,6 +78,7 @@ RANKING_NOTES = {
     "Elo": ("Elo", "Avg_Pct", "Avg_IMP", "Wins"),
     "Declarer": ("DD_Tricks_Diff_Avg", "Declarer_Pct"),
     "Defender": ("Defense_Tricks_Diff_Avg", "Defender_Pct"),
+    "Bidding": ("Bid_IMP_Avg", "Bid_Pct", "Field_Contract_Rate_Pct"),
     "Opening Lead": ("Lead_Cost_Avg", "Lead_Best_Pct"),
     "Par": ("Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct", "Sacrifice_Rate_Pct", "Par_Score_Rate_Pct", "Par_Diff_Avg"),
 }
@@ -296,7 +298,9 @@ def _show_player_history(sessions: pl.DataFrame, boards: pl.DataFrame, row: Any,
     st.markdown(f"#### Boards: **{player_name}**")
     st.caption(
         "DD_Tricks_Diff is tricks taken minus double-dummy tricks for the declarer. "
-        "DD_Lead_Cost is the tricks the opening lead gave up against the best double-dummy lead."
+        "DD_Lead_Cost is the tricks the opening lead gave up against the best double-dummy lead. "
+        "Bid_Score_NS is the final contract scored double dummy, and Bid_IMP_NS its cross-IMPs against "
+        "the other tables' contracts, also scored double dummy."
     )
     _detail_grid(
         elo_brill.player_event_boards(boards, tournament_id, player_id),
@@ -333,7 +337,7 @@ def _sidebar(event_types: List[str]) -> Dict[str, Any]:
 
         ranking = st.radio(
             "Rank By", list(elo_brill.RANKINGS), key="brill_ranking",
-            help="Elo, or one skill: declarer play, defence, opening leads, bidding to par.",
+            help="Elo, or one skill: declarer play, defense, bidding against the field, opening leads, bidding to par.",
         )
         player_type = st.radio(
             "Players", list(elo_brill.PLAYER_TYPE_OPTIONS), key="brill_player_type", horizontal=True,
