@@ -76,11 +76,12 @@ RANKING_TITLES = {
 }
 RANKING_NOTES = {
     "Elo": ("Elo", "Avg_Pct", "Avg_IMP", "Wins"),
-    "Declarer": ("DD_Tricks_Diff_Avg", "Declarer_Pct"),
-    "Defender": ("Defense_Tricks_Diff_Avg", "Defender_Pct"),
-    "Bidding": ("Bid_IMP_Avg", "Bid_Pct", "Field_Contract_Rate_Pct"),
-    "Opening Lead": ("Lead_Cost_Avg", "Lead_Best_Pct"),
-    "Par": ("Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct", "Sacrifice_Rate_Pct", "Par_Score_Rate_Pct", "Par_Diff_Avg"),
+    "Declarer": ("Declarer_vs_Field", "Declarer_vs_Field_HW", "DD_Tricks_Diff_Avg", "Declarer_Pct"),
+    "Defender": ("Defense_vs_Field", "Defense_vs_Field_HW", "Defense_Tricks_Diff_Avg", "Defender_Pct"),
+    "Bidding": ("Bid_IMP_Avg", "Bid_IMP_HW", "Bid_Pct", "Field_Contract_Rate_Pct"),
+    "Opening Lead": ("Lead_Cost_vs_Field", "Lead_Cost_vs_Field_HW", "Lead_Cost_Avg", "Lead_Best_Pct"),
+    "Par": ("Par_Rate_vs_Field", "Par_Rate_vs_Field_HW", "Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct",
+            "Sacrifice_Rate_Pct", "Par_Score_Rate_Pct", "Par_Diff_Avg"),
 }
 
 # URL query param -> sidebar widget session state.
@@ -469,6 +470,12 @@ def main() -> None:
             f"all-event ratings of the players with {elo_brill.SCALE_MIN_GAMES} or more events, so a number "
             "means the same whichever filters are set. The **Title** column uses standard bands (≥2400 IM, "
             "≥2500 GM, ≥2600 SGM). **Elo_Raw** is the rating before scaling."
+        )
+    if ranking != "Elo":
+        st.caption(
+            "Every skill ranking compares each board with the **other tables on the same board**, so a player "
+            "who joined later, or played harder deals, is not ranked up or down for the boards they happened "
+            "to get. The **_HW** column is the 95% range: ranks closer together than that are not reliably apart."
         )
     for column in RANKING_NOTES[ranking]:
         if not (ranking == "Elo" and column == "Elo"):

@@ -101,7 +101,7 @@ class BiddingScoreTests(unittest.TestCase):
         boards = _board_rows({"H:a": [100, 100], "H:b": [-50, 100], "H:c": [-50, -50]})
         sessions = elo_brill.rate_sessions(elo_brill.session_table(boards))
         table = elo_brill.order_for_ranking(elo_brill.leaderboard(boards, sessions, (DEFAULT_ELO, 1.0)), "Bidding")
-        self.assertEqual(table.columns[:6], ["Bidding_Rank", "Player_Name", "Type", "Bid_IMP_Avg", "Bid_Pct", "Field_Contract_Rate_Pct"])
+        self.assertEqual(table.columns[:7], ["Bidding_Rank", "Player_Name", "Type", "Bid_IMP_Avg", "Bid_IMP_HW", "Bid_Pct", "Field_Contract_Rate_Pct"])
         self.assertEqual(table["Player_Name"].to_list(), ["a", "b", "c"])
         self.assertEqual(table["Bidding_Rank"].to_list(), [1, 2, 3])
 
@@ -199,6 +199,36 @@ class LeaderboardTests(unittest.TestCase):
         self.assertEqual(rows["ann"]["Par_Contract_Rate_Pct"], 100.0)
         # Defence is the declarer's double-dummy difference with the sign turned.
         self.assertEqual(rows["ann"]["Defense_Tricks_Diff_Avg"], -1.0)
+
+    def test_field_residuals_compare_with_the_other_tables_on_the_board(self) -> None:
+        # ann and bob both declared board 1 (South): +1 and -1 double-dummy tricks.
+        boards = _board_rows({"H:ann": [100], "H:bob": [-100], "H:cid": [100]}, declarers=["S"])
+        boards = boards.with_columns(
+            pl.when(pl.col("Player_ID") == "H:cid").then(pl.lit("E")).otherwise(pl.col("Declarer_Direction")).alias("Declarer_Direction"))
+        got = {r["Player_ID"]: r for r in elo_brill.add_field_residuals(boards).iter_rows(named=True)}
+        self.assertEqual(got["H:ann"]["Declarer_Resid"], 2.0)   # +1 against bob's -1
+        self.assertEqual(got["H:bob"]["Declarer_Resid"], -2.0)
+        self.assertIsNone(got["H:cid"]["Declarer_Resid"])        # cid defended
+        self.assertIsNone(got["H:cid"]["Defense_Resid"])         # no other table defended
+        # Par: ann and cid reached par, bob did not -> ann +50 points, bob -100.
+        self.assertEqual(got["H:ann"]["Par_Rate_Resid"], 50.0)
+        self.assertEqual(got["H:bob"]["Par_Rate_Resid"], -100.0)
+
+    def test_harder_boards_do_not_lower_a_field_rank(self) -> None:
+        # ann played only a hard board where every declarer lost 2 tricks and she lost 1;
+        # bob played only an easy board where every declarer gained 1 and he gained 1.
+        hard = _board_rows({"H:ann": [100], "H:x": [100], "H:y": [100]}, tournament_id="hard")
+        easy = _board_rows({"H:bob": [100], "H:p": [100], "H:q": [100]}, tournament_id="easy",
+                           event_time="2026-11-02T11:00:00+00:00")
+        hard = hard.with_columns(pl.when(pl.col("Player_ID") == "H:ann").then(-1).otherwise(-2).cast(easy["DD_Tricks_Diff"].dtype).alias("DD_Tricks_Diff"))
+        boards = pl.concat([hard, easy])
+        sessions = elo_brill.rate_sessions(elo_brill.session_table(boards))
+        table = elo_brill.leaderboard(boards, sessions, elo_brill.elo_scale(sessions, min_games=1), min_games=1)
+        rows = {r["Player_Name"]: r for r in table.to_dicts()}
+        self.assertLess(rows["ann"]["DD_Tricks_Diff_Avg"], rows["bob"]["DD_Tricks_Diff_Avg"])
+        self.assertEqual(rows["ann"]["Declarer_vs_Field"], 1.0)
+        self.assertEqual(rows["bob"]["Declarer_vs_Field"], 0.0)
+        self.assertEqual(rows["ann"]["Declarer_Rank"], 1)
 
     def test_min_games_drops_players_before_ranking(self) -> None:
         self.assertTrue(elo_brill.leaderboard(self.boards, self.sessions, self.scale, min_games=2).is_empty())

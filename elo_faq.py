@@ -81,7 +81,14 @@ _BRILL: List[Section] = [
          "Each compares a player's results with double dummy (perfect play with all hands seen): "
          "tricks taken as declarer, tricks held as defender, the contract reached against the other "
          "tables' contracts, the tricks an opening lead gives up, and how often the auction reaches "
-         "the par contract. They measure one phase of the game, not overall strength."),
+         "the par contract. They measure one phase of the game, not overall strength.\n\n"
+         "Declarer, Defender, Opening Lead and Par are ranked **against the field on the same boards**: on "
+         "each board your figure is compared with the average of the other tables that declared, defended "
+         "or led on that board, and the ranking is the mean of those differences (the _vs_Field columns). "
+         "Players who joined at different times play different boards, and some days' deals are harder "
+         "than others; this keeps that from moving a rank. Bidding is already measured against the other "
+         "tables on each board. The _HW columns give the 95% range of each figure: when two players' "
+         "figures differ by less than about that much, their order may be luck."),
         ("bidding", "How is the Bidding ranking worked out?",
          "On every board, the final contract at your table is scored as if both sides then played "
          "double dummy, with any double or redouble included. That score is compared with every other "

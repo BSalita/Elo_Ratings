@@ -770,21 +770,26 @@ ALL_EVENTS = "All Events"
 # Ranking name -> (rank column, columns that lead the table after the identity columns).
 RANKINGS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "Elo": ("Elo_Rank", ()),
-    "Declarer": ("Declarer_Rank", ("Declarer_Rank", "DD_Tricks_Diff_Avg", "DD_Tricks_Declared", "Declarer_Pct")),
-    "Defender": ("Defender_Rank", ("Defender_Rank", "Defense_Tricks_Diff_Avg", "Boards_Defended", "Defender_Pct")),
-    "Bidding": ("Bidding_Rank", ("Bidding_Rank", "Bid_IMP_Avg", "Bid_Pct", "Field_Contract_Rate_Pct")),
-    "Opening Lead": ("Leader_Rank", ("Leader_Rank", "Lead_Cost_Avg", "Lead_Best_Pct", "Leads_Scored")),
+    "Declarer": ("Declarer_Rank", (
+        "Declarer_Rank", "Declarer_vs_Field", "Declarer_vs_Field_HW", "DD_Tricks_Diff_Avg", "DD_Tricks_Declared",
+        "Declarer_Pct")),
+    "Defender": ("Defender_Rank", (
+        "Defender_Rank", "Defense_vs_Field", "Defense_vs_Field_HW", "Defense_Tricks_Diff_Avg", "Boards_Defended",
+        "Defender_Pct")),
+    "Bidding": ("Bidding_Rank", ("Bidding_Rank", "Bid_IMP_Avg", "Bid_IMP_HW", "Bid_Pct", "Field_Contract_Rate_Pct")),
+    "Opening Lead": ("Leader_Rank", (
+        "Leader_Rank", "Lead_Cost_vs_Field", "Lead_Cost_vs_Field_HW", "Lead_Cost_Avg", "Lead_Best_Pct", "Leads_Scored")),
     "Par": ("Par_Rank", (
-        "Par_Rank", "Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct", "Sacrifice_Rate_Pct",
-        "Par_Score_Rate_Pct", "Par_Diff_Avg")),
+        "Par_Rank", "Par_Rate_vs_Field", "Par_Rate_vs_Field_HW", "Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct",
+        "Sacrifice_Rate_Pct", "Par_Score_Rate_Pct", "Par_Diff_Avg")),
 }
 LEADERBOARD_COLUMNS = (
     "Elo_Rank", "Player_Name", "Type", "Elo", "Title", "Games", "Boards", "Avg_Pct", "Avg_IMP", "Wins",
-    "Declarer_Rank", "DD_Tricks_Diff_Avg", "DD_Tricks_Declared", "Declarer_Pct",
-    "Defender_Rank", "Defense_Tricks_Diff_Avg", "Boards_Defended", "Defender_Pct",
-    "Leader_Rank", "Lead_Cost_Avg", "Lead_Best_Pct", "Leads_Scored",
-    "Bidding_Rank", "Bid_IMP_Avg", "Bid_Pct", "Field_Contract_Rate_Pct",
-    "Par_Rank", "Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct", "Sacrifice_Rate_Pct",
+    "Declarer_Rank", "Declarer_vs_Field", "Declarer_vs_Field_HW", "DD_Tricks_Diff_Avg", "DD_Tricks_Declared", "Declarer_Pct",
+    "Defender_Rank", "Defense_vs_Field", "Defense_vs_Field_HW", "Defense_Tricks_Diff_Avg", "Boards_Defended", "Defender_Pct",
+    "Leader_Rank", "Lead_Cost_vs_Field", "Lead_Cost_vs_Field_HW", "Lead_Cost_Avg", "Lead_Best_Pct", "Leads_Scored",
+    "Bidding_Rank", "Bid_IMP_Avg", "Bid_IMP_HW", "Bid_Pct", "Field_Contract_Rate_Pct",
+    "Par_Rank", "Par_Rate_vs_Field", "Par_Rate_vs_Field_HW", "Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct", "Sacrifice_Rate_Pct",
     "Par_Score_Rate_Pct", "Par_Diff_Avg",
     "Last_Played", "Elo_Raw", "Player_ID",
 )
@@ -798,6 +803,26 @@ METRIC_DEFINITIONS = {
     "DD_Tricks_Diff_Avg": "Declarer play: mean of tricks taken minus double-dummy tricks on boards "
                           "the player's side declared (the entrant plays North's contracts too). Higher is better.",
     "Declarer_Pct": "Mean board percentage on boards the player's side declared.",
+    "Declarer_vs_Field": "The Declarer ranking: on each board the player's side declared, tricks taken minus "
+                         "double dummy, less the same figure averaged over the other tables that declared "
+                         "the board; then the mean. 0 is the field's level on the same boards, higher is "
+                         "better. It removes how easy or hard the player's boards were.",
+    "Declarer_vs_Field_HW": "95% range of Declarer_vs_Field (plus or minus). Two players whose figures differ "
+                            "by less than about the larger range are not reliably apart.",
+    "Defense_vs_Field": "The Defender ranking: Defense_Tricks_Diff on each board East or West declared, less "
+                        "the same figure averaged over the other tables that defended the board; then the "
+                        "mean. 0 is the field's level, higher is better.",
+    "Defense_vs_Field_HW": "95% range of Defense_vs_Field (plus or minus).",
+    "Lead_Cost_vs_Field": "The Opening Lead ranking: tricks the lead gave up against the best double-dummy "
+                          "lead, less the same figure averaged over the other tables that led on the board; "
+                          "then the mean. 0 is the field's level, lower is better.",
+    "Lead_Cost_vs_Field_HW": "95% range of Lead_Cost_vs_Field (plus or minus).",
+    "Par_Rate_vs_Field": "The Par ranking: percentage points by which the player reached a contract scoring "
+                         "at least par more often than the other tables on the same boards. 0 is the "
+                         "field's level, higher is better.",
+    "Par_Rate_vs_Field_HW": "95% range of Par_Rate_vs_Field (plus or minus).",
+    "Bid_IMP_HW": "95% range of Bid_IMP_Avg (plus or minus). Two players whose figures differ by less than "
+                  "about the larger range are not reliably apart.",
     "Defense_Tricks_Diff_Avg": "Defense: mean of double-dummy tricks minus the tricks declarer took, "
                                "on boards East or West declared. Higher is better. The partner is a robot.",
     "Defender_Pct": "Mean board percentage on boards East or West declared.",
@@ -890,6 +915,43 @@ def _pct(expr: pl.Expr) -> pl.Expr:
     return (expr.cast(pl.Float64).mean() * 100).round(1)
 
 
+def _half_width(expr: pl.Expr, digits: int) -> pl.Expr:
+    """95% half-width of a mean: 1.96 standard errors; null below two values."""
+    values = expr.drop_nulls().cast(pl.Float64)
+    return pl.when(values.count() > 1).then(1.96 * values.std() / values.count().sqrt()).otherwise(None).round(digits)
+
+
+# (value, the rows it applies to) for each figure compared with the other tables on the same board.
+_FIELD_RESIDUALS = {
+    "Declarer_Resid": (pl.col("DD_Tricks_Diff").cast(pl.Float64), pl.col("Declarer_Direction").is_in(list(ENTRANT_DECLARES))),
+    "Defense_Resid": (-pl.col("DD_Tricks_Diff").cast(pl.Float64), pl.col("Declarer_Direction").is_in(["E", "W"])),
+    "Lead_Cost_Resid": (pl.col("DD_Lead_Cost").cast(pl.Float64), pl.col("Declarer_Direction") == ENTRANT_LEADS_AGAINST),
+    "Par_Rate_Resid": (pl.col("Is_Par_Contract").cast(pl.Float64) * 100, pl.lit(True)),
+}
+
+
+def add_field_residuals(boards: pl.DataFrame) -> pl.DataFrame:
+    """Each table's figure minus the mean of the OTHER tables' same figure on the
+    same board (only tables where it applies: those that declared, defended or
+    led). Null where it does not apply or no other table qualifies.
+
+    Players who joined at different times play different boards; comparing
+    with the field on each board removes how hard the boards were, so a player
+    with harder deals is not ranked down for them.
+    """
+    board = ["tournament_id", "Board"]
+    out = boards
+    for name, (value, applies) in _FIELD_RESIDUALS.items():
+        own = pl.when(applies).then(value).otherwise(None)
+        total = own.sum().over(board)
+        count = own.count().over(board)
+        others_mean = (total - own) / (count - 1)
+        out = out.with_columns(
+            pl.when(own.is_not_null() & (count > 1)).then(own - others_mean).otherwise(None).alias(name)
+        )
+    return out
+
+
 def leaderboard(
     boards: pl.DataFrame,
     sessions: pl.DataFrame,
@@ -921,7 +983,16 @@ def leaderboard(
     if played.is_empty():
         return pl.DataFrame(schema={column: pl.String for column in LEADERBOARD_COLUMNS})
 
-    quality = boards.group_by("Player_ID").agg(
+    quality = add_field_residuals(boards).group_by("Player_ID").agg(
+        pl.col("Declarer_Resid").mean().round(3).alias("Declarer_vs_Field"),
+        _half_width(pl.col("Declarer_Resid"), 3).alias("Declarer_vs_Field_HW"),
+        pl.col("Defense_Resid").mean().round(3).alias("Defense_vs_Field"),
+        _half_width(pl.col("Defense_Resid"), 3).alias("Defense_vs_Field_HW"),
+        pl.col("Lead_Cost_Resid").mean().round(3).alias("Lead_Cost_vs_Field"),
+        _half_width(pl.col("Lead_Cost_Resid"), 3).alias("Lead_Cost_vs_Field_HW"),
+        pl.col("Par_Rate_Resid").mean().round(1).alias("Par_Rate_vs_Field"),
+        _half_width(pl.col("Par_Rate_Resid"), 1).alias("Par_Rate_vs_Field_HW"),
+        _half_width(pl.col("Bid_IMP_NS"), 3).alias("Bid_IMP_HW"),
         pl.col("Pct_NS").mean().round(2).alias("Avg_Pct"),
         pl.col("IMP_NS").mean().round(2).alias("Avg_IMP"),
         pl.col("DD_Tricks_Diff").filter(declares).cast(pl.Float64).mean().round(3).alias("DD_Tricks_Diff_Avg"),
@@ -951,11 +1022,11 @@ def leaderboard(
         pl.col("Elo").map_elements(get_elo_title, return_dtype=pl.String).alias("Title"),
         pl.col("Elo_Raw").round(1),
         _rank("Elo_Raw", "Elo_Rank"),
-        _rank("DD_Tricks_Diff_Avg", "Declarer_Rank"),
-        _rank("Defense_Tricks_Diff_Avg", "Defender_Rank"),
-        _rank("Lead_Cost_Avg", "Leader_Rank", descending=False),
+        _rank("Declarer_vs_Field", "Declarer_Rank"),
+        _rank("Defense_vs_Field", "Defender_Rank"),
+        _rank("Lead_Cost_vs_Field", "Leader_Rank", descending=False),
         _rank("Bid_IMP_Avg", "Bidding_Rank"),
-        _rank("Par_Contract_Rate_Pct", "Par_Rank"),
+        _rank("Par_Rate_vs_Field", "Par_Rank"),
     )
     return table.select(LEADERBOARD_COLUMNS).sort("Elo_Rank", "Player_Name")
 
