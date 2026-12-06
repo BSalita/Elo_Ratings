@@ -46,10 +46,12 @@ from foresight import (
     acbl_foresight_stats,
     attach_foresight,
 )
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import re
+
+import vs_morty
 
 DATA_ROOT = pathlib.Path(
     os.environ.get("DATA_ROOT") or (pathlib.Path(__file__).resolve().parent / "data")
@@ -2444,3 +2446,48 @@ def acbl_detail(
             raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# vs Morty: a player compared with Morty, our bridge robot, on the player's own deals (vs_morty.py)
+# ---------------------------------------------------------------------------
+
+_VS_MORTY_NOT_AVAILABLE = (
+    "Not computed for this player. Ask for it with POST /acbl/vs_morty/request?player=<ACBL number>; "
+    "requested players are computed within about a day."
+)
+
+
+@app.get("/acbl/vs_morty")
+def acbl_vs_morty(
+    player: str = Query(..., description="ACBL player number"),
+    partner: str | None = Query(None, description="ACBL number of one partner (default: all partners)"),
+    venue: str = Query("all", pattern="^(all|club|tournament)$"),
+    examples: int = Query(3, ge=0, le=10),
+) -> dict:
+    """Headline (bidding gap with its competitive / constructive split, declarer and defense edges, overall),
+    the by-partner table, example boards, caveats and the engine stamp. 404 when not computed or opted out."""
+    d = vs_morty.data_dir(DATA_ROOT)
+    players, boards = vs_morty.load(d)
+    out = vs_morty.summarize(players, boards, player, partner=partner, venue=venue, n_examples=examples,
+                             opted_out=vs_morty.optout_ids(d))
+    if out is None:
+        raise HTTPException(status_code=404, detail={"computed": False, "player": player,
+                                                     "message": _VS_MORTY_NOT_AVAILABLE})
+    return out
+
+
+@app.post("/acbl/vs_morty/request")
+def acbl_vs_morty_request(request: Request, player: str = Query(..., description="ACBL player number")) -> dict:
+    """Queue a player for the 'vs Morty' comparison (one request a player a week; a daily limit per client)."""
+    d = vs_morty.data_dir(DATA_ROOT)
+    res = vs_morty.request_player(d, player, request.client.host if request.client else None)
+    status = res["status"]
+    if status == "invalid":
+        raise HTTPException(status_code=400, detail=res)
+    if status == "rate_limited":
+        raise HTTPException(status_code=429, detail=res)
+    if status == "opted_out":
+        raise HTTPException(status_code=404, detail={"computed": False, "player": player,
+                                                     "message": "Not available for this player."})
+    return {"player": player, **res}

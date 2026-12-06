@@ -307,6 +307,93 @@ def _fetch_remote_detail_table(
     return pl.DataFrame(payload.get("rows", []))
 
 
+def _vs_morty_fmt(d: dict | None, unit: str = "", digits: int = 1) -> str:
+    if not d or d.get("mean") is None:
+        return "-"
+    hw = d.get("hw")
+    text = f"{d['mean']:+.{digits}f}{unit}"
+    return f"{text} ±{hw:.{digits}f}" if hw is not None else text
+
+
+def _render_vs_morty(player_id: str, player_name: str) -> None:
+    """'vs Morty' expander: the player compared with Morty, our robot, on the player's own deals (GET /acbl/vs_morty)."""
+    base_url = _acbl_api_base_url()
+    if base_url is None:
+        return
+    with st.expander(f"🤖 vs Morty: {player_name} compared with our robot on the same deals", expanded=False):
+        cols = st.columns(2)
+        venue = cols[0].radio("Events", ["all", "club", "tournament"], horizontal=True, key=f"vsm_venue_{player_id}")
+        timeout = int(os.getenv("ACBL_API_TIMEOUT_SECONDS", "180"))
+        try:
+            r = requests.get(f"{base_url}/acbl/vs_morty", params={"player": player_id, "venue": venue}, timeout=timeout)
+        except requests.exceptions.RequestException as exc:
+            st.warning(f"vs Morty is not reachable: {exc}")
+            return
+        if r.status_code == 404:
+            st.info("Not computed yet for this player. Morty replays the auctions of a player's own deals on request; "
+                    "results usually arrive within a day.")
+            if st.button("Request the comparison", key=f"vsm_request_{player_id}"):
+                q = requests.post(f"{base_url}/acbl/vs_morty/request", params={"player": player_id}, timeout=timeout)
+                if q.status_code == 200:
+                    st.success(f"Requested ({q.json().get('status', '').replace('_', ' ')}).")
+                else:
+                    st.warning(f"Not queued: {q.json().get('detail')}")
+            return
+        r.raise_for_status()
+        out = r.json()
+        partners = {"All partners": None}
+        for p in out.get("by_partner", []):
+            if p.get("partner_id"):
+                partners[f"{p['partner_name']} ({p['boards']:,} boards)"] = p["partner_id"]
+        choice = cols[1].selectbox("Partner", list(partners), key=f"vsm_partner_{player_id}")
+        if partners[choice]:
+            r = requests.get(f"{base_url}/acbl/vs_morty",
+                             params={"player": player_id, "venue": venue, "partner": partners[choice]}, timeout=timeout)
+            r.raise_for_status()
+            out = r.json()
+        h = out.get("headline")
+        if not h:
+            st.info("No boards for this choice.")
+            return
+        st.caption(f"{h['boards']:,} boards in {h['sessions']:,} sessions. Figures are Morty minus the player per board "
+                   "(MP% points against the real field; ± = 95% range). Negative = the player did better.")
+        m = st.columns(4)
+        m[0].metric("Bidding (MP%, double dummy)", _vs_morty_fmt(h["bidding_gap_mp"]))
+        m[1].metric("Competitive part", _vs_morty_fmt(h["competitive_mp"]))
+        m[2].metric("Constructive part", _vs_morty_fmt(h["constructive_mp"]))
+        m[3].metric("Overall (MP%)", _vs_morty_fmt(h["overall_mp"]))
+        m = st.columns(4)
+        m[0].metric("Player's declarer edge (tricks)", _vs_morty_fmt(h["declarer_edge_tricks"], digits=2))
+        m[1].metric("Player's defense edge (tricks)", _vs_morty_fmt(h["defense_edge_tricks"], digits=2))
+        m[2].metric("Player's real MP%", f"{h['real_mp']['mean']:.1f}")
+        m[3].metric("Morty's MP% (average card play)", f"{h['morty_mp_model']['mean']:.1f}")
+        st.caption(f"The player's side declared {h['his_side_declares_pct']:.0f}% of boards, Morty's side "
+                   f"{h['morty_side_declares_pct']:.0f}%; same contract on {h['same_contract_pct']:.0f}%. The edges are the "
+                   "player's tricks against the other tables in the same deal.")
+        if out.get("by_partner") and not partners[choice]:
+            st.markdown("**By partner** (partners with 300+ boards; the rest pooled)")
+            st.dataframe(pl.DataFrame([{
+                "Partner": p["partner_name"], "Boards": p["boards"],
+                "Bidding": _vs_morty_fmt(p["bidding_gap_mp"]), "Competitive": _vs_morty_fmt(p["competitive_mp"]),
+                "Constructive": _vs_morty_fmt(p["constructive_mp"]),
+                "Declarer edge": _vs_morty_fmt(p["declarer_edge_tricks"], digits=2),
+                "Defense edge": _vs_morty_fmt(p["defense_edge_tricks"], digits=2),
+                "Real MP%": round(p["real_mp"]["mean"], 1), "Overall": _vs_morty_fmt(p["overall_mp"]),
+            } for p in out["by_partner"]]).to_pandas(), hide_index=True, use_container_width=True)
+        if out.get("examples"):
+            st.markdown("**Example boards**")
+            st.dataframe(pl.DataFrame([{
+                "Date": e["date"], "Session": e["session"], "Seat": e["seat"], "Partner": e["partner_name"],
+                "Player's contract": e["his_contract"], "Tricks": e["his_tricks"], "Morty's contract": e["m_contract"],
+                "Morty's auction": e["m_auction"], "Field": e["field_contracts"],
+                "MP% DD (player / Morty)": f"{e['his_dd_mp']:.0f} / {e['m_dd_mp']:.0f}",
+            } for e in out["examples"]]).to_pandas(), hide_index=True, use_container_width=True)
+        st.caption(" ".join(out.get("caveats", [])))
+        stamp = out.get("stamp", {})
+        st.caption(f"Morty engine {stamp.get('engine_sha')}, config {str(stamp.get('served_config_md5'))[:8]}, "
+                   f"opponents: {stamp.get('opponents')}, computed {stamp.get('computed_at')}.")
+
+
 def _table_cache_keys() -> list[str]:
     return [k for k in st.session_state.keys() if isinstance(k, str) and k.startswith("cached_table_")]
 
@@ -1345,6 +1432,7 @@ def _acbl_report_panel() -> None:
                                 st.warning("Missing Player_ID in selected row.")
                             else:
                                 scroll_to_here(f"acbl:{club_or_tournament}:player:{player_id}")
+                                _render_vs_morty(player_id, player_name)
                                 st.markdown(f"#### Session History: **{player_name}** ({player_id})")
                                 detail = _fetch_remote_detail_table(
                                     club_or_tournament=club_or_tournament,
