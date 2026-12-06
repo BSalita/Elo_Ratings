@@ -107,6 +107,12 @@ def _round(d: dict, digits: int) -> dict:
             "hw": None if d["hw"] is None else round(d["hw"], digits), "n": d["n"]}
 
 
+def _share_pct(s: pl.Series) -> float | None:
+    """Percent of true values, or None when there are none to count."""
+    m = s.cast(pl.Float64).mean()
+    return None if m is None else round(float(m) * 100, 1)
+
+
 def headline(b: pl.DataFrame) -> dict:
     """The summary figures over a set of board rows (one player)."""
     b = b.with_columns(
@@ -134,9 +140,9 @@ def headline(b: pl.DataFrame) -> dict:
         "constructive_mp": _pct(boot_mean(col("_cons"), ss)),
         "his_contract_mp_dd": _pct(boot_mean(col("his_dd_mp"), ss)),
         "morty_contract_mp_dd": _pct(boot_mean(col("m_dd_mp"), ss)),
-        "same_contract_pct": round(float(b["same_contract"].cast(pl.Float64).mean()) * 100, 1),
-        "his_side_declares_pct": round(float(b["side_declares"].cast(pl.Float64).mean()) * 100, 1),
-        "morty_side_declares_pct": round(float(b["m_side_declares"].cast(pl.Float64).mean()) * 100, 1),
+        "same_contract_pct": _share_pct(b["same_contract"]),
+        "his_side_declares_pct": _share_pct(b["side_declares"]),
+        "morty_side_declares_pct": _share_pct(b["m_side_declares"]),
         "declarer_edge_tricks": _round(boot_mean(dec["field_resid"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
                                                  dec["session"].to_list()), 3),
         "defense_edge_tricks": _round(boot_mean((-dfn["field_resid"].cast(pl.Float64)).fill_null(np.nan).to_numpy(),
@@ -196,11 +202,11 @@ def summarize(players: pl.DataFrame, boards: pl.DataFrame, player: str, partner:
     by_partner = []
     if b.height:
         counts = b.group_by(["partner_id"]).agg(pl.len().alias("n"), pl.col("partner_name").last()).sort("n", descending=True)
-        big = counts.filter(pl.col("n") >= MIN_PARTNER_BOARDS)
+        big = counts.filter((pl.col("n") >= MIN_PARTNER_BOARDS) & pl.col("partner_id").is_not_null())
         for r in big.iter_rows(named=True):
             h = headline(b.filter(pl.col("partner_id") == r["partner_id"]))
             by_partner.append({"partner_id": r["partner_id"], "partner_name": r["partner_name"], **h})
-        rest = b.filter(~pl.col("partner_id").is_in(big["partner_id"].to_list()))
+        rest = b.filter(pl.col("partner_id").is_null() | ~pl.col("partner_id").is_in(big["partner_id"].to_list()))
         if rest.height:
             by_partner.append({"partner_id": None, "partner_name": "Others", **headline(rest)})
     if partner:

@@ -58,6 +58,15 @@ class VsMortyTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
+    def test_unknown_partner_boards_pool_into_others(self) -> None:
+        """Boards with no recorded partner (null partner_id) go to 'Others', even past the partner threshold."""
+        b = self.boards.with_columns(
+            pl.when(pl.col("partner_id") == "200001").then(None).otherwise(pl.col("partner_id")).alias("partner_id"))
+        out = vs_morty.summarize(self.players, b, "100001")
+        self.assertEqual([r["partner_name"] for r in out["by_partner"]], ["Others"])
+        self.assertEqual(out["by_partner"][0]["boards"], out["headline"]["boards"])
+        self.assertIsNotNone(out["by_partner"][0]["same_contract_pct"])
+
     def test_boot_mean_exact_and_range(self) -> None:
         r = vs_morty.boot_mean([1.0, 2.0, 3.0, 4.0], ["a", "a", "b", "b"])
         self.assertAlmostEqual(r["mean"], 2.5)
