@@ -783,8 +783,43 @@ RANKINGS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
         "Par_Rank", "Par_Rate_vs_Field", "Par_Rate_vs_Field_HW", "Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct",
         "Sacrifice_Rate_Pct", "Par_Score_Rate_Pct", "Par_Diff_Avg")),
 }
+# ACBL-equivalent Elo (estimate). Morty AI, a Brill entrant, was measured on ACBL deals (2026-12-06 pilot of
+# 20 ACBL players): its bidding with average human card play scores like an ACBL player rated 1547 (95% range
+# 1530 to 1563); with its own declarer play credited, 1555. Both Elo systems use the logistic 400 curve on board
+# matchpoint fractions; an ACBL player's rating counts half in a partnership, a Brill entrant's whole (its robot
+# partner is the same for everyone), so equal expected matchpoints give
+#   ACBL difference = 2 x Brill raw difference = 2 x (Brill SD / 400) x Brill displayed difference.
+ACBL_ANCHOR_PLAYER_ID = "R:MortyAI"
+ACBL_ANCHOR_ELO = 1547.0
+ACBL_ANCHOR_LO = 1530.0
+ACBL_ANCHOR_HI = 1563.0
+ACBL_ANCHOR_ELO_DECLARER_CREDIT = 1555.0
+# ACBL players with 100+ rated sessions, latest joint club + tournament rating (39,634 players, 2026-12-05).
+ACBL_ELO_TOP_1PCT = 1621.0
+ACBL_ELO_TOP_01PCT = 1654.0
+ACBL_ELO_MEDIAN = 1524.0
+ACBL_EQUIVALENT_COLUMNS = ("ACBL_Elo_Est", "ACBL_Elo_Lo", "ACBL_Elo_Hi")
+
+
+def acbl_equivalent(table: pl.DataFrame, sessions: pl.DataFrame) -> pl.DataFrame:
+    """ACBL_Elo_Est and its 95% range (the anchor's range; the entrant's own rating noise is not included) for
+    every row, from Elo_Raw against the anchor's latest raw rating in the same replayed sessions. Null when the
+    anchor has no event in the view."""
+    anchor = (sessions.filter(pl.col("Player_ID") == ACBL_ANCHOR_PLAYER_ID)
+              .sort("Event_Time", "tournament_id")["Elo_After"])
+    if anchor.is_empty() or anchor[-1] is None:
+        return table.with_columns(*[pl.lit(None, dtype=pl.Int32).alias(c) for c in ACBL_EQUIVALENT_COLUMNS])
+    delta = 2.0 * (pl.col("Elo_Raw").cast(pl.Float64) - float(anchor[-1]))
+    return table.with_columns(
+        (ACBL_ANCHOR_ELO + delta).round(0).cast(pl.Int32).alias("ACBL_Elo_Est"),
+        (ACBL_ANCHOR_LO + delta).round(0).cast(pl.Int32).alias("ACBL_Elo_Lo"),
+        (ACBL_ANCHOR_HI + delta).round(0).cast(pl.Int32).alias("ACBL_Elo_Hi"),
+    )
+
+
 LEADERBOARD_COLUMNS = (
-    "Elo_Rank", "Player_Name", "Type", "Elo", "Title", "Games", "Boards", "Avg_Pct", "Avg_IMP", "Wins",
+    "Elo_Rank", "Player_Name", "Type", "Elo", "Title", "ACBL_Elo_Est", "ACBL_Elo_Lo", "ACBL_Elo_Hi",
+    "Games", "Boards", "Avg_Pct", "Avg_IMP", "Wins",
     "Declarer_Rank", "Declarer_vs_Field", "Declarer_vs_Field_HW", "DD_Tricks_Diff_Avg", "DD_Tricks_Declared", "Declarer_Pct",
     "Defender_Rank", "Defense_vs_Field", "Defense_vs_Field_HW", "Defense_Tricks_Diff_Avg", "Boards_Defended", "Defender_Pct",
     "Leader_Rank", "Lead_Cost_vs_Field", "Lead_Cost_vs_Field_HW", "Lead_Cost_Avg", "Lead_Best_Pct", "Leads_Scored",
@@ -798,6 +833,11 @@ METRIC_DEFINITIONS = {
            "event in the date range, on a fixed chess-style scale: 1500 and 400 are the mean and "
            "standard deviation of the all-event ratings of the players with 10 or more events.",
     "Avg_Pct": "Mean board matchpoint percentage against the other tables, IMP events included.",
+    "ACBL_Elo_Est": "Estimated ACBL player Elo: the same result on ACBL's scale, anchored on Morty AI, a robot also "
+                    f"measured against ACBL players (it rates about {ACBL_ANCHOR_ELO:.0f} there). ACBL_Elo_Lo / "
+                    "ACBL_Elo_Hi are the 95% range of that anchor. For orientation: the ACBL median is about "
+                    f"{ACBL_ELO_MEDIAN:.0f}, the top 1% start near {ACBL_ELO_TOP_1PCT:.0f} and the top 0.1% near "
+                    f"{ACBL_ELO_TOP_01PCT:.0f}. An estimate: see the FAQ.",
     "Avg_IMP": "Mean cross-IMPs per board against the other tables.",
     "Wins": "Events where the site ranked the player first.",
     "DD_Tricks_Diff_Avg": "Declarer play: mean of tricks taken minus double-dummy tricks on boards "
@@ -1028,6 +1068,7 @@ def leaderboard(
         _rank("Bid_IMP_Avg", "Bidding_Rank"),
         _rank("Par_Rate_vs_Field", "Par_Rank"),
     )
+    table = acbl_equivalent(table, sessions)
     return table.select(LEADERBOARD_COLUMNS).sort("Elo_Rank", "Player_Name")
 
 

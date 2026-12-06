@@ -257,6 +257,47 @@ class LeaderboardTests(unittest.TestCase):
         self.assertEqual(standings["Player_Name"][0], "ann")
 
 
+class AcblEquivalentTests(unittest.TestCase):
+    """The anchor entrant maps to its ACBL rating; others move by twice their raw Brill difference."""
+
+    def setUp(self) -> None:
+        anchor = elo_brill.ACBL_ANCHOR_PLAYER_ID
+        self.boards = _board_rows({anchor: [100, 100], "H:ann": [420, 200], "H:bob": [-50, -100]},
+                                  types={anchor: elo_brill.ROBOT})
+        self.sessions = elo_brill.rate_sessions(elo_brill.session_table(self.boards))
+        self.scale = elo_brill.elo_scale(self.sessions, min_games=1)
+
+    def test_anchor_and_conversion(self) -> None:
+        table = elo_brill.leaderboard(self.boards, self.sessions, self.scale, min_games=1)
+        rows = {r["Player_ID"]: r for r in table.to_dicts()}
+        anchor = rows[elo_brill.ACBL_ANCHOR_PLAYER_ID]
+        self.assertEqual(anchor["ACBL_Elo_Est"], round(elo_brill.ACBL_ANCHOR_ELO))
+        self.assertEqual((anchor["ACBL_Elo_Lo"], anchor["ACBL_Elo_Hi"]),
+                         (round(elo_brill.ACBL_ANCHOR_LO), round(elo_brill.ACBL_ANCHOR_HI)))
+        for pid in ("H:ann", "H:bob"):
+            r = rows[pid]
+            expected = elo_brill.ACBL_ANCHOR_ELO + 2 * (r["Elo_Raw"] - anchor["Elo_Raw"])
+            self.assertLessEqual(abs(r["ACBL_Elo_Est"] - expected), 1.0)
+            self.assertEqual(r["ACBL_Elo_Hi"] - r["ACBL_Elo_Lo"], round(elo_brill.ACBL_ANCHOR_HI - elo_brill.ACBL_ANCHOR_LO))
+        self.assertGreater(rows["H:ann"]["ACBL_Elo_Est"], anchor["ACBL_Elo_Est"])
+        self.assertLess(rows["H:bob"]["ACBL_Elo_Est"], anchor["ACBL_Elo_Est"])
+
+    def test_same_as_displayed_difference_times_sd(self) -> None:
+        mean, sd = self.scale
+        table = elo_brill.leaderboard(self.boards, self.sessions, self.scale, min_games=1)
+        rows = {r["Player_ID"]: r for r in table.to_dicts()}
+        a, b = rows["H:ann"], rows[elo_brill.ACBL_ANCHOR_PLAYER_ID]
+        # 2 x (SD / 400) x displayed difference, within the rounding of the displayed Elo
+        via_display = 2 * (sd / 400) * (a["Elo"] - b["Elo"])
+        self.assertLessEqual(abs((a["ACBL_Elo_Est"] - b["ACBL_Elo_Est"]) - via_display), 2 * sd / 400 + 1)
+
+    def test_no_anchor_in_view_gives_nulls(self) -> None:
+        boards = self.boards.filter(pl.col("Player_ID") != elo_brill.ACBL_ANCHOR_PLAYER_ID)
+        sessions = elo_brill.rate_sessions(elo_brill.session_table(boards))
+        table = elo_brill.leaderboard(boards, sessions, self.scale, min_games=1)
+        self.assertEqual(table["ACBL_Elo_Est"].null_count(), table.height)
+
+
 class SelectionAndScaleTests(unittest.TestCase):
     """An MP-only or IMP-only view is its own rating, and every view shares one scale."""
 

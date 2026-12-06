@@ -75,7 +75,7 @@ RANKING_TITLES = {
     "Par": "Par Rankings",
 }
 RANKING_NOTES = {
-    "Elo": ("Elo", "Avg_Pct", "Avg_IMP", "Wins"),
+    "Elo": ("Elo", "ACBL_Elo_Est", "Avg_Pct", "Avg_IMP", "Wins"),
     "Declarer": ("Declarer_vs_Field", "Declarer_vs_Field_HW", "DD_Tricks_Diff_Avg", "Declarer_Pct"),
     "Defender": ("Defense_vs_Field", "Defense_vs_Field_HW", "Defense_Tricks_Diff_Avg", "Defender_Pct"),
     "Bidding": ("Bid_IMP_Avg", "Bid_IMP_HW", "Bid_Pct", "Field_Contract_Rate_Pct"),

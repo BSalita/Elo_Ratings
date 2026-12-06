@@ -63,6 +63,24 @@ _BRILL: List[Section] = [
          "matchpoint events land on one common scale. **Avg_IMP** is shown as well for IMP results."),
         ("elo-raw", "What is Elo_Raw?",
          "The rating before it is put on the common scale. Compare players with **Elo**."),
+        ("acbl-equivalent", "What is ACBL_Elo_Est, the estimated ACBL Elo?",
+         "A rough translation of a Brill rating to the ACBL player Elo. One entrant, the robot **Morty AI**, "
+         "was also measured against ACBL players: its bidding, played out as average club and tournament "
+         "players play, scores like an ACBL player rated about **1547** (95% range 1530 to 1563; about 1555 "
+         "if its own declarer play is credited). Every other entrant is placed from that anchor by the "
+         "difference in Brill rating, converted with the two systems' own formulas: both expect the same "
+         "result from the same rating gap, but an ACBL player's rating counts half in a partnership while a "
+         "Brill entrant plays every board beside the same robot partner, so one Brill rating point is worth "
+         "two ACBL points (100 points of the displayed Brill Elo are about 13 ACBL points today). "
+         "ACBL_Elo_Lo / ACBL_Elo_Hi carry the anchor's range only; an entrant's own rating has its own "
+         "uncertainty on top. For orientation, the ACBL median is about 1524, the top 1% start near 1621 "
+         "and the top 0.1% near 1654.\n\n"
+         "Treat it as an estimate: (1) the anchor measures bidding with average human card play, not the "
+         "whole game; (2) Brill fields are robots and strong online players, ACBL fields are human club and "
+         "tournament players, and the conversion assumes one rating gap means the same in both; on ACBL data "
+         "the observed gap per matchpoint percent is about a third smaller than the formula's, so the spread "
+         "of these estimates may be a little wide; (3) it rests on one anchor, so if that entrant's Brill "
+         "rating moves, every estimate moves with it. It is shown only in views where the anchor played."),
     ]),
     ("Rankings and filters", [
         ("rank-differs", "Why can I be top-rated overall but not in a single series or scoring (or the reverse)?",
