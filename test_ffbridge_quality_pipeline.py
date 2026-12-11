@@ -18,6 +18,7 @@ from ffbridge_quality_pipeline import (
     LancelotDDMismatchError,
     NoQualityRowsError,
     QUALITY_BOARD_COLUMNS,
+    SEATS,
     SCHEMA_VERSION,
     SessionAudit,
     _apply_lancelot_dd_audit,
@@ -28,6 +29,7 @@ from ffbridge_quality_pipeline import (
     _ddss_columns_from_table,
     _stale_dd_par_deals,
     _fragment_schema_is_current,
+    add_session_deal_mismatch,
     _has_embedded_dd_table,
     _import_mlbridge,
     _official_hrs_cache,
@@ -879,7 +881,10 @@ class FFBridgeQualityPipelineTests(unittest.TestCase):
         self.assertNotIn("EV_NS_NV_Max", cache_out.columns)
 
     def test_player_and_pair_aggregates_rank_high_values_first(self) -> None:
-        quality = normalize_quality_frame(_quality_input(), session_dates=_dates())
+        quality = add_session_deal_mismatch(
+            normalize_quality_frame(_quality_input(), session_dates=_dates())
+        )
+        self.assertFalse(quality["Deal_Mismatch"].any())
         players = build_player_sidecar(quality)
         pairs = build_pair_sidecar(quality)
         player_20 = players.filter(pl.col("player_id") == "20").row(0, named=True)
@@ -926,7 +931,7 @@ class FFBridgeQualityPipelineTests(unittest.TestCase):
             pl.Series("Lead_Is_DD_Best", [False, True]),
             pl.Series("SD_Lead_Cost", [0.5, 0.25], dtype=pl.Float32),
         )
-        quality = normalize_quality_frame(frame, session_dates=_dates())
+        quality = add_session_deal_mismatch(normalize_quality_frame(frame, session_dates=_dates()))
         self.assertEqual(quality["DD_Lead_Cost"].to_list(), [2, 0])
         players = {
             row["player_id"]: row for row in build_player_sidecar(quality).to_dicts()
@@ -993,6 +998,10 @@ class FFBridgeQualityPipelineTests(unittest.TestCase):
             self.assertEqual(parsed["raw_unmapped_seat_count"], 99)
             self.assertGreaterEqual(parsed["raw_unmapped_seat_count"], parsed["unmapped_seat_count"])
             self.assertEqual(parsed["board_rows"], 2)
+            self.assertEqual(parsed["deal_mismatch_rows"], 0)
+            self.assertIn(
+                "Deal_Mismatch", pl.read_parquet_schema(out / "ffbridge_quality_boards.parquet")
+            )
             self.assertTrue(all((out / name).is_file() for name in parsed["files"].values()))
             self.assertFalse(list(out.glob(".*.tmp")))
 
@@ -1066,6 +1075,136 @@ def _one_session_source(root: pathlib.Path) -> pathlib.Path:
     )
     _write_json(source / "results" / "teams" / "50" / "session" / "5" / "scores.json", [])
     return source
+
+
+def _club_rows(session_id: str, club: str, diffs: dict[int, list[int]]) -> list[dict[str, Any]]:
+    """One club's board-quality rows: four NS pairs against four EW pairs.
+
+    Boards 1-2 pair NS i with EW i; board 3 with EW i+1, which joins the
+    tables into one lineup group. ``diffs[board]`` is DD_Tricks_Diff per table;
+    North declares everywhere.
+    """
+    rows = []
+    for board, table_diffs in diffs.items():
+        for table, diff in enumerate(table_diffs):
+            ew = table if board < 3 else (table + 1) % len(table_diffs)
+            players = {
+                "N": f"{club}n{table}",
+                "S": f"{club}s{table}",
+                "E": f"{club}e{ew}",
+                "W": f"{club}w{ew}",
+            }
+            rows.append(
+                {
+                    "session_id": session_id,
+                    "board_id": f"{session_id}-{board}",
+                    "Board": board,
+                    "group_id": None,
+                    "team_id": f"{club}{table}",
+                    "Date": date(2026, 10, 13),
+                    "Pair_Declarer_Direction": "NS",
+                    "Declarer_Direction": "N",
+                    **{f"Player_ID_{seat}": players[seat] for seat in SEATS},
+                    "Pair_ID_NS": "_".join(sorted((players["N"], players["S"]))),
+                    "Pair_ID_EW": "_".join(sorted((players["E"], players["W"]))),
+                    "Is_Par_Suit": True,
+                    "Is_Sacrifice": False,
+                    "Sacrifice_Opportunity": False,
+                    "Par_Contract_Score_NS": 1,
+                    "Par_Contract_Score_EW": -1,
+                    "DD_Tricks_Diff": diff,
+                    "DD_Lead_Cost": 1,
+                    "Lead_Is_DD_Best": False,
+                    "SD_Lead_Cost": None,
+                }
+            )
+    return rows
+
+
+def _club_quality(rows: list[dict[str, Any]]) -> pl.DataFrame:
+    return pl.DataFrame(
+        rows,
+        schema={
+            "session_id": pl.String,
+            "board_id": pl.String,
+            "Board": pl.Int32,
+            "group_id": pl.String,
+            "team_id": pl.String,
+            "Date": pl.Date,
+            "Pair_Declarer_Direction": pl.String,
+            "Declarer_Direction": pl.String,
+            **{f"Player_ID_{seat}": pl.String for seat in SEATS},
+            "Pair_ID_NS": pl.String,
+            "Pair_ID_EW": pl.String,
+            "Is_Par_Suit": pl.Boolean,
+            "Is_Sacrifice": pl.Boolean,
+            "Sacrifice_Opportunity": pl.Boolean,
+            "Par_Contract_Score_NS": pl.Int8,
+            "Par_Contract_Score_EW": pl.Int8,
+            "DD_Tricks_Diff": pl.Int8,
+            "DD_Lead_Cost": pl.UInt8,
+            "Lead_Is_DD_Best": pl.Boolean,
+            "SD_Lead_Cost": pl.Float32,
+        },
+    ).select(*QUALITY_BOARD_COLUMNS)
+
+
+class FFBridgeDealMismatchTests(unittest.TestCase):
+    """Results whose club did not play the official deal count for no quality metric."""
+
+    def _frame(self) -> pl.DataFrame:
+        # Session 1: club "a" played other hands (+5 everywhere); club "b" is
+        # normal except board 3, where three of four tables are far off.
+        # Session 2: club "a"'s players again, now on the right deals.
+        return _club_quality(
+            _club_rows("1", "a", {board: [5, 5, 5, 5] for board in (1, 2, 3)})
+            + _club_rows("1", "b", {1: [0, 0, 1, 0], 2: [0, -1, 0, 0], 3: [5, 5, 4, 0]})
+            + _club_rows("2", "a", {1: [1, 0, 0, 0], 2: [0, 0, 0, 0], 3: [0, 0, 0, 0]})
+        )
+
+    def test_flag_marks_the_club_and_the_board_in_their_session_only(self) -> None:
+        flagged = add_session_deal_mismatch(self._frame())
+        by_key = flagged.group_by("session_id", "team_id", "Board").agg(
+            pl.col("Deal_Mismatch").all()
+        )
+        club_a_1 = by_key.filter((pl.col("session_id") == "1") & pl.col("team_id").str.starts_with("a"))
+        self.assertTrue(club_a_1["Deal_Mismatch"].all())
+        self.assertEqual(club_a_1.height, 12)
+        club_b = flagged.filter(pl.col("team_id").str.starts_with("b"))
+        self.assertEqual(
+            club_b.filter(pl.col("Deal_Mismatch"))["Board"].unique().to_list(), [3]
+        )
+        self.assertFalse(flagged.filter(pl.col("session_id") == "2")["Deal_Mismatch"].any())
+        self.assertEqual(int(flagged["Deal_Mismatch"].sum()), 12 + 4)
+        # Row order and every other column are unchanged.
+        self.assertTrue(flagged.drop("Deal_Mismatch").equals(self._frame()))
+
+    def test_sidecars_leave_flagged_rows_out_of_every_metric(self) -> None:
+        flagged = add_session_deal_mismatch(self._frame())
+        players = {row["player_id"]: row for row in build_player_sidecar(flagged).to_dicts()}
+        # Club "a" North 0 declared +5 three times in session 1 and +1, 0, 0 in session 2.
+        self.assertEqual(players["an0"]["dd_tricks_diff_avg"], 1 / 3)
+        self.assertEqual(players["an0"]["dd_tricks_declared"], 3)
+        self.assertEqual(players["an0"]["Sessions"], 1)
+        self.assertEqual(players["an0"]["Board_Rows"], 3)
+        # The leader's lead counts also drop the flagged session.
+        self.assertEqual(players["ae0"]["leads_scored"], len(
+            flagged.filter(~pl.col("Deal_Mismatch") & (pl.col("Player_ID_E") == "ae0"))
+        ))
+        # Club "b"'s board 3 is left out at all four tables, even the one at DD.
+        self.assertEqual(players["bn3"]["dd_tricks_declared"], 2)
+        self.assertEqual(players["bn0"]["dd_tricks_declared"], 2)
+        self.assertEqual(players["bn0"]["dd_tricks_diff_avg"], 0.0)
+        pairs = {row["pair_id"]: row for row in build_pair_sidecar(flagged).to_dicts()}
+        self.assertEqual(pairs["an0_as0"]["dd_tricks_diff_avg"], 1 / 3)
+        self.assertEqual(pairs["an0_as0"]["par_contract_rate"], 1.0)
+        self.assertEqual(pairs["an0_as0"]["Board_Rows"], 3)
+
+    def test_sidecars_require_the_flag(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Deal_Mismatch"):
+            build_player_sidecar(self._frame())
+        with self.assertRaisesRegex(ValueError, "Deal_Mismatch"):
+            build_pair_sidecar(self._frame())
 
 
 class FFBridgeQualityIncrementalTests(unittest.TestCase):

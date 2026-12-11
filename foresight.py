@@ -539,6 +539,19 @@ def _require_columns(frame_columns: Any, required: tuple[str, ...], label: str) 
         raise ValueError(f"{label} lacks columns {missing}")
 
 
+# ffbridge_quality_pipeline.DEAL_MISMATCH_COLUMN: the row's club did not play the official deal.
+FF_DEAL_MISMATCH = "Deal_Mismatch"
+# One play of a board, shared by the quality boards and the club board results.
+_FF_PLAY_KEY = ("session_id", "Board", "Player_ID_N", "Player_ID_E", "Player_ID_S", "Player_ID_W")
+
+
+def _ff_play_key_exprs() -> list[pl.Expr]:
+    return [
+        pl.col(column).cast(pl.Int64 if column == "Board" else pl.Utf8).alias(column)
+        for column in _FF_PLAY_KEY
+    ]
+
+
 def _ff_pair_id(first: str, second: str) -> pl.Expr:
     """FFBridge Elo pair key: the two ids, lexically sorted, joined by ``_``."""
     a = pl.col(first).cast(pl.Utf8)
@@ -557,9 +570,11 @@ def ffbridge_lead_stats(boards: pl.LazyFrame, rating_type: str) -> pl.DataFrame:
     columns = boards.collect_schema().names()
     _require_columns(
         columns,
-        ("Declarer_Direction", "DD_Lead_Cost", "SD_Lead_Cost"),
+        ("Declarer_Direction", "DD_Lead_Cost", "SD_Lead_Cost", FF_DEAL_MISMATCH),
         "FFBridge quality boards",
     )
+    # Clubs that did not play the official deal have meaningless lead costs.
+    boards = boards.filter(~pl.col(FF_DEAL_MISMATCH))
     declarer = pl.col("Declarer_Direction")
     if rating_type == "Players":
         _require_columns(columns, tuple(f"Player_ID_{s}" for s in "NESW"), "FFBridge quality boards")
@@ -593,13 +608,36 @@ def ffbridge_lead_stats(boards: pl.LazyFrame, rating_type: str) -> pl.DataFrame:
     )
 
 
-def ffbridge_guess_stats(club_boards: pl.LazyFrame, rating_type: str) -> pl.DataFrame:
-    """Guess statistics from the FFBridge club board results (``ffbridge_club_board_results_augmented.parquet``)."""
+def ffbridge_mismatched_plays(quality_boards: pl.LazyFrame) -> pl.LazyFrame:
+    """Keys of the quality boards' Deal_Mismatch rows: session, board and the four seats."""
+    _require_columns(
+        quality_boards.collect_schema().names(),
+        (FF_DEAL_MISMATCH, *_FF_PLAY_KEY),
+        "FFBridge quality boards",
+    )
+    return (
+        quality_boards.filter(pl.col(FF_DEAL_MISMATCH))
+        .select(_ff_play_key_exprs())
+        .unique()
+    )
+
+
+def ffbridge_guess_stats(
+    club_boards: pl.LazyFrame, rating_type: str, mismatched: pl.LazyFrame
+) -> pl.DataFrame:
+    """Guess statistics from the FFBridge club board results (``ffbridge_club_board_results_augmented.parquet``).
+
+    ``mismatched`` (from ffbridge_mismatched_plays) lists plays whose club did
+    not play the official deal; they are left out.
+    """
     columns = club_boards.collect_schema().names()
     _require_columns(
         columns,
-        ("Declarer", "Dummy", "Tricks", "DD_Tricks", "SC_Guess_Declarer"),
+        ("Declarer", "Dummy", "Tricks", "DD_Tricks", "SC_Guess_Declarer", *_FF_PLAY_KEY),
         "FFBridge club board results",
+    )
+    club_boards = club_boards.with_columns(_ff_play_key_exprs()).join(
+        mismatched, on=list(_FF_PLAY_KEY), how="anti"
     )
     if rating_type == "Players":
         entity = pl.col("Declarer").cast(pl.Utf8)
@@ -699,7 +737,8 @@ def ffbridge_foresight_stats(
             return frame
         return frame.filter(pl.col("session_id").cast(pl.Utf8).is_in(session_ids))
 
-    if quality_boards_path is None or not Path(quality_boards_path).is_file():
+    has_quality = quality_boards_path is not None and Path(quality_boards_path).is_file()
+    if not has_quality:
         frames["lead"] = None
         status["lead"] = "unavailable: FFBridge quality boards parquet not found"
     else:
@@ -711,8 +750,18 @@ def ffbridge_foresight_stats(
             "unavailable: ffbridge_club_board_results_augmented.parquet not found "
             "(set FFBRIDGE_STATS_CLUB_BOARD_RESULTS)"
         )
+    elif not has_quality:
+        frames["guess"] = None
+        status["guess"] = (
+            "unavailable: FFBridge quality boards parquet not found "
+            "(its Deal_Mismatch rows must be left out)"
+        )
     else:
-        frames["guess"] = ffbridge_guess_stats(scan(Path(club_boards_path)), rating_type)
+        frames["guess"] = ffbridge_guess_stats(
+            scan(Path(club_boards_path)),
+            rating_type,
+            ffbridge_mismatched_plays(scan(Path(quality_boards_path))),
+        )
         status["guess"] = "ok"
     frames["home"] = ffbridge_home_stats(results, rating_type)
     status["home"] = "ok"

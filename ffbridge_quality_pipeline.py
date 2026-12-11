@@ -27,7 +27,8 @@ import requests
 
 
 # 3: opening-lead columns (DD_Lead_Cost, Lead_Is_DD_Best, SD_Lead_Cost).
-SCHEMA_VERSION = 3
+# 4: Deal_Mismatch on the board parquet; flagged rows left out of the sidecars.
+SCHEMA_VERSION = 4
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x40000
 _FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000
@@ -86,6 +87,11 @@ QUALITY_BOARD_COLUMNS = (
     "Pair_ID_EW",
     *QUALITY_COLUMNS,
 )
+# True where the row's club did not play FFBridge's official deal (see
+# postmortem-ffbridge/ffbridge_deal_check.py). Written to the board parquet
+# only (session fragments do not store it); every quality metric leaves
+# these rows out. Elo ratings from FFBridge percentages are unaffected.
+DEAL_MISMATCH_COLUMN = "Deal_Mismatch"
 QUALITY_METRIC_DEFINITIONS = {
     "DD_Tricks_Diff_Avg": {
         "formula": "mean(Tricks - DD_Tricks)",
@@ -124,6 +130,10 @@ QUALITY_METRIC_DEFINITIONS = {
         "attribution": "opening leader only; defending partnership in pair reports",
     },
     "filter_scope": "same sessions and teams selected by the leaderboard filters",
+    "deal_mismatch": (
+        "results whose club did not play the official deal (Deal_Mismatch) are left "
+        "out of every metric above"
+    ),
 }
 
 
@@ -1128,6 +1138,73 @@ def apply_identity_map(
     )
 
 
+@functools.cache
+def _deal_check_module() -> Any:
+    """postmortem-ffbridge's ffbridge_deal_check (a sibling of this repo in src)."""
+    module_dir = pathlib.Path(__file__).resolve().parent.parent / "postmortem-ffbridge"
+    if not (module_dir / "ffbridge_deal_check.py").is_file():
+        raise FileNotFoundError(f"ffbridge_deal_check.py not found in {module_dir}")
+    if str(module_dir) not in sys.path:
+        sys.path.insert(0, str(module_dir))
+    import ffbridge_deal_check
+
+    if ffbridge_deal_check.DEAL_MISMATCH_COLUMN != DEAL_MISMATCH_COLUMN:
+        raise ValueError(
+            f"ffbridge_deal_check names its flag {ffbridge_deal_check.DEAL_MISMATCH_COLUMN!r}, "
+            f"expected {DEAL_MISMATCH_COLUMN!r}"
+        )
+    return ffbridge_deal_check
+
+
+def add_session_deal_mismatch(board_quality: pl.DataFrame) -> pl.DataFrame:
+    """``board_quality`` with Deal_Mismatch (replaced if present), computed per session.
+
+    Uses ffbridge_deal_check.add_deal_mismatch, whose clubs are the connected
+    pairs of one session's lineup graph. The quality frame keeps only
+    DD_Tricks_Diff (Tricks - DD_Tricks, from the declarer's side), which is
+    all the check reads, so it is passed as Tricks against a DD_Tricks of 0.
+    No Section_Name: a pair plays in one section, so the graph keeps sections apart.
+    """
+    _require_columns(
+        board_quality,
+        ["session_id", "Board", "DD_Tricks_Diff", *(f"Player_ID_{seat}" for seat in SEATS)],
+        "Board quality frame",
+    )
+    deal_check = _deal_check_module()
+    if board_quality.is_empty():
+        return board_quality.with_columns(pl.lit(False).alias(DEAL_MISMATCH_COLUMN))
+    check_input = board_quality.select(
+        pl.int_range(pl.len(), dtype=pl.UInt32).alias("_row"),
+        pl.col("session_id").cast(pl.String),
+        "Board",
+        pl.col("DD_Tricks_Diff").alias("Tricks"),
+        pl.lit(0, dtype=pl.Int8).alias("DD_Tricks"),
+        *(f"Player_ID_{seat}" for seat in SEATS),
+    )
+    flagged = (
+        pl.concat(
+            [
+                deal_check.add_deal_mismatch(session).select("_row", DEAL_MISMATCH_COLUMN)
+                for session in check_input.partition_by("session_id")
+            ],
+            how="vertical",
+        )
+        .sort("_row")
+        .get_column(DEAL_MISMATCH_COLUMN)
+    )
+    if flagged.len() != board_quality.height:
+        raise ValueError("Deal check lost rows")
+    return board_quality.with_columns(flagged)
+
+
+def _without_deal_mismatch(board_quality: pl.DataFrame) -> pl.DataFrame:
+    """Rows whose club played the official deal; fails if the flag was never computed."""
+    _require_columns(board_quality, [DEAL_MISMATCH_COLUMN], "Board quality frame")
+    if board_quality[DEAL_MISMATCH_COLUMN].null_count():
+        raise ValueError(f"{DEAL_MISMATCH_COLUMN} has nulls")
+    return board_quality.filter(~pl.col(DEAL_MISMATCH_COLUMN))
+
+
 def _rank_desc(column: str, alias: str) -> pl.Expr:
     return pl.col(column).rank(method="min", descending=True).cast(pl.Int32).alias(alias)
 
@@ -1185,6 +1262,8 @@ def _lead_exprs(on_lead: pl.Expr) -> list[pl.Expr]:
 
 
 def build_player_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
+    """Per-player quality metrics; Deal_Mismatch rows count for nothing."""
+    board_quality = _without_deal_mismatch(board_quality)
     appearances = pl.concat(
         [
             board_quality.select(
@@ -1220,6 +1299,8 @@ def build_player_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
 
 
 def build_pair_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
+    """Per-pair quality metrics; Deal_Mismatch rows count for nothing."""
+    board_quality = _without_deal_mismatch(board_quality)
     appearances = pl.concat(
         [
             board_quality.select(
@@ -3747,6 +3828,15 @@ def write_quality_artifacts(
 
     ``sd_lead_samples`` (0 = off) is recorded so --if-stale rebuilds when it changes."""
     validate_unique_board_plays(board_quality)
+    started = time.perf_counter()
+    board_quality = add_session_deal_mismatch(board_quality)
+    deal_mismatch_rows = int(board_quality[DEAL_MISMATCH_COLUMN].sum())
+    print(
+        f"[quality-builder] deal check: {deal_mismatch_rows} of {board_quality.height} rows "
+        f"in {board_quality.filter(pl.col(DEAL_MISMATCH_COLUMN))['session_id'].n_unique()} "
+        f"sessions don't match the official deal ({time.perf_counter() - started:.1f}s)",
+        flush=True,
+    )
     player_quality = build_player_sidecar(board_quality)
     pair_quality = build_pair_sidecar(board_quality)
     output_dir = pathlib.Path(output_dir)
@@ -3768,6 +3858,7 @@ def write_quality_artifacts(
         "source_dir": str(pathlib.Path(source_dir)),
         "cutoff": cutoff.isoformat(),
         "board_rows": board_quality.height,
+        "deal_mismatch_rows": deal_mismatch_rows,
         "player_rows": player_quality.height,
         "pair_rows": pair_quality.height,
         "unmapped_seat_count": authoritative_unmapped,

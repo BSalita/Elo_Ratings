@@ -229,6 +229,7 @@ def _ff_quality_boards() -> pl.LazyFrame:
     return pl.DataFrame(
         {
             "session_id": ["10", "10", "20"],
+            "Board": [1, 2, 1],
             "Declarer_Direction": ["W", "N", "S"],
             "Player_ID_N": ["1", "1", "1"],
             "Player_ID_E": ["2", "2", "2"],
@@ -238,6 +239,7 @@ def _ff_quality_boards() -> pl.LazyFrame:
             "Pair_ID_EW": ["2_4", "2_4", "2_4"],
             "DD_Lead_Cost": [0, 1, 0],
             "SD_Lead_Cost": [0.5, 0.0, 0.25],
+            "Deal_Mismatch": [False, False, False],
         },
         schema_overrides={"DD_Lead_Cost": pl.UInt8, "SD_Lead_Cost": pl.Float32},
     ).lazy()
@@ -262,15 +264,46 @@ def test_ffbridge_guesses_go_to_the_declarer_and_the_declaring_pair() -> None:
             "Tricks": [9, 8, 10, 7],
             "DD_Tricks": [9, 9, 10, 7],
             "SC_Guess_Declarer": [0.0, 1.0, 0.0, None],
+            "Board": [1, 2, 3, 1],
+            **{f"Player_ID_{seat}": ["7", "x", "5", "y"] for seat in "NESW"},
         }
     ).lazy()
-    players = {r["entity_id"]: r for r in fs.ffbridge_guess_stats(boards, "Players").to_dicts()}
+    no_mismatch = fs.ffbridge_mismatched_plays(_ff_quality_boards())
+    players = {
+        r["entity_id"]: r for r in fs.ffbridge_guess_stats(boards, "Players", no_mismatch).to_dicts()
+    }
     assert set(players) == {"7"}
     assert players["7"]["guess_n"] == 3
     # x = (0, 1, 0), y = (0, -1, 0): the slope is -1.
     assert players["7"]["guess_sxy"] / players["7"]["guess_sxx"] == pytest.approx(-1.0)
-    pairs = fs.ffbridge_guess_stats(boards, "Pairs")
+    pairs = fs.ffbridge_guess_stats(boards, "Pairs", no_mismatch)
     assert pairs.get_column("entity_id").to_list() == ["5_7"]
+
+
+def test_ffbridge_foresight_leaves_out_plays_whose_club_did_not_play_the_deal() -> None:
+    quality = _ff_quality_boards().with_columns(pl.Series("Deal_Mismatch", [True, False, False]))
+    # Session 10's first row (West declares, North leads) is flagged.
+    players = {r["entity_id"]: r for r in fs.ffbridge_lead_stats(quality, "Players").to_dicts()}
+    assert "1" not in players
+    assert players["2"]["lead_n"] == 1
+    club = pl.DataFrame(
+        {
+            "session_id": ["10", "10", "20"],
+            "Board": [1, 2, 1],
+            "Player_ID_N": ["1", "1", "1"],
+            "Player_ID_E": ["2", "2", "2"],
+            "Player_ID_S": ["3", "3", "3"],
+            "Player_ID_W": ["4", "4", "4"],
+            "Declarer": ["4", "4", "4"],
+            "Dummy": ["2", "2", "2"],
+            "Tricks": [13, 8, 9],
+            "DD_Tricks": [8, 9, 9],
+            "SC_Guess_Declarer": [0.0, 1.0, 0.5],
+        }
+    ).lazy()
+    guess = fs.ffbridge_guess_stats(club, "Players", fs.ffbridge_mismatched_plays(quality))
+    # Session 10 board 1 is the flagged play; the other two remain.
+    assert guess.row(0, named=True)["guess_n"] == 2
 
 
 def _ff_results() -> pl.DataFrame:

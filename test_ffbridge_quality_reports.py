@@ -74,6 +74,7 @@ def _board_quality() -> pl.DataFrame:
             "DD_Lead_Cost": [1, 0],
             "Lead_Is_DD_Best": [False, True],
             "SD_Lead_Cost": [None, None],
+            "Deal_Mismatch": [False, False],
         },
         schema_overrides={
             "DD_Lead_Cost": pl.UInt8,
