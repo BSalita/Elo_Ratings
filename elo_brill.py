@@ -302,6 +302,21 @@ def list_closed_tournaments() -> List[Dict[str, Any]]:
     return [row for row in rows if client.is_closed(row)]
 
 
+# Skipped events this recent are tried again at every refresh: Brill can close an event before its
+# results are readable, and an event fetched then has "no board results" (2026-12-08/09: four
+# Declare only / Defend only events stayed out of the ratings for good).
+RETRY_SKIPPED_DAYS = 14
+
+
+def skips_to_retry(closed: Sequence[Dict[str, Any]], skipped: Dict[str, str], today: date) -> set[str]:
+    """Skipped events played within RETRY_SKIPPED_DAYS of today: fetch them again."""
+    since = (today - timedelta(days=RETRY_SKIPPED_DAYS)).isoformat()
+    return {
+        t["id"] for t in closed
+        if t["id"] in skipped and (t.get("starts_at") or t.get("created_at") or "")[:10] >= since
+    }
+
+
 def built_tournament_ids() -> set[str]:
     if not FRAGMENT_DIR.is_dir():
         return set()
@@ -707,6 +722,8 @@ def update_dataset(
             path.unlink()
         closed = list_closed_tournaments()
         skipped = {} if rebuild else _skipped_ids()
+        retried = skips_to_retry(closed, skipped, datetime.now(timezone.utc).date())
+        skipped = {tid: why for tid, why in skipped.items() if tid not in retried}
         have = built_tournament_ids()
         wanted = [t for t in closed if t["id"] not in have and t["id"] not in skipped]
         if limit is not None:

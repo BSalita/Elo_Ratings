@@ -402,3 +402,16 @@ def test_incomplete_event_needs_ranks_and_the_ranked_field():
     assert incomplete_event(full, [{**s, "final_rank": None} for s in standings]) == "no final ranks yet"
     # an unfinished entrant without a rank is not required
     assert incomplete_event(full, standings + [{"display_name": "Robo", "final_rank": None}]) is None
+
+
+def test_recent_skipped_events_are_retried():
+    from datetime import date
+    closed = [
+        {"id": "old", "starts_at": "2026-11-01T10:00:00+00:00"},
+        {"id": "new", "starts_at": "2026-12-08T10:00:00+00:00"},
+        {"id": "built", "starts_at": "2026-12-09T10:00:00+00:00"},
+        {"id": "created", "starts_at": None, "created_at": "2026-12-10T08:00:00+00:00"},
+    ]
+    skipped = {"old": "no board results", "new": "no board results", "created": "no field round"}
+    assert elo_brill.skips_to_retry(closed, skipped, date(2026, 12, 12)) == {"new", "created"}
+    assert elo_brill.skips_to_retry(closed, skipped, date(2027, 1, 30)) == set()
