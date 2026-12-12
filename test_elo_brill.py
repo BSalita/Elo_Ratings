@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 import polars as pl
 
+import brill_deviations
 import elo_brill
 from elo_common import DEFAULT_ELO
 
@@ -29,9 +30,13 @@ def _board_rows(scores: dict[str, list[int]], tournament_id: str = "t1", event_t
                 "Par_Diff_NS": score - 100, "Sacrifice_Opportunity": False, "Is_Sacrifice": False,
                 # 1NT by the declarer: made when the score is positive, one down otherwise.
                 "BidLvl": 1, "BidSuit": "N", "Dbl": "", "Vul": "None", "DD_Tricks": 7 if score > 0 else 6,
+                "ParScore_NS": 100, "Dealer": "S", "Contract": "1N",
+                # South (12 HCP, 3-3-3-4) opens 1NT, off-system (15-17), on the first board only.
+                "PBN": "N:AKQJ.AKQ.AKQ.AKQ 5432.432.432.432 T98.T98.T98.T987 76.J765.J765.J65",
+                "Auction": ("1N P P P" if index == 0 else "P P P P"),
             })
     frame = pl.DataFrame(rows, schema_overrides={"Site_Rank": pl.Int32})
-    return elo_brill.add_bidding_scores(elo_brill.add_field_scores(frame))
+    return brill_deviations.add_deviation_flags(elo_brill.add_bidding_scores(elo_brill.add_field_scores(frame)))
 
 
 def _contract_rows(tables: list[tuple[str, int | None, str | None, str, int | None, str]], vul: str = "None") -> pl.DataFrame:
@@ -229,6 +234,23 @@ class LeaderboardTests(unittest.TestCase):
         self.assertEqual(rows["ann"]["Declarer_vs_Field"], 1.0)
         self.assertEqual(rows["bob"]["Declarer_vs_Field"], 0.0)
         self.assertEqual(rows["ann"]["Declarer_Rank"], 1)
+
+    def test_off_system_columns(self) -> None:
+        table = elo_brill.leaderboard(self.boards, self.sessions, self.scale, min_games=1)
+        rows = {row["Player_Name"]: row for row in table.to_dicts()}
+        # Every player bid 3 boards; the 1NT on board 1 is flagged for all.
+        self.assertEqual(rows["ann"]["Boards_Bid"], 3)
+        self.assertEqual(rows["ann"]["OffSys_Boards"], 1)
+        self.assertAlmostEqual(rows["ann"]["OffSys_Per_100"], 33.33)
+        # ann: flagged board 100% against the field, boards 2 and 3 75% and 100% -> +12.5.
+        self.assertEqual(rows["ann"]["OffSys_Pct"], 100.0)
+        self.assertEqual(rows["ann"]["OffSys_Pct_Effect"], 12.5)
+        self.assertEqual(rows["ann"]["OffSys_Rank"], 1)
+        flagged = elo_brill.player_offsys_boards(self.boards, "H:ann")
+        self.assertEqual(flagged["Board"].to_list(), [1])
+        self.assertIn("tournament=t1&entrant=ann", flagged["Postmortem_URL"][0])
+        ordered = elo_brill.order_for_ranking(table, "Off-system calls")
+        self.assertEqual(ordered.columns[:4], ["OffSys_Rank", "Player_Name", "Type", "OffSys_Per_100"])
 
     def test_min_games_drops_players_before_ranking(self) -> None:
         self.assertTrue(elo_brill.leaderboard(self.boards, self.sessions, self.scale, min_games=2).is_empty())

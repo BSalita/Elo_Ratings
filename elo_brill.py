@@ -10,6 +10,7 @@ Data path
   fetch_new_tournaments()           closed events not built yet -> board rows
   augment_boards()                  double dummy, par, lead cost, matchpoints, cross-IMPs
   add_bidding_scores()              contracts scored double dummy against the other tables (at load)
+  add_deviation_flags()             off-system calls by the entrant (brill_deviations, at load)
   boards/{tournament_id}.parquet    one fragment per event (the cache)
   brill_boards.parquet              all fragments, one row per entrant per board
   brill_sessions.parquet            one row per entrant per event, with Elo
@@ -42,6 +43,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 import numpy as np
 import polars as pl
 
+import brill_deviations
 from elo_common import (
     DEFAULT_ELO,
     K_FACTOR,
@@ -58,7 +60,7 @@ SESSIONS_PATH = CACHE_DIR / "brill_sessions.parquet"
 METADATA_PATH = CACHE_DIR / "brill_elo_metadata.json"
 
 # Bump when a fragment's columns or their meaning change; old fragments are rebuilt.
-SCHEMA_VERSION = 2  # 2: IMP_NS on the WBF table (2026-11-26)
+SCHEMA_VERSION = 3  # 2: IMP_NS on the WBF table (2026-11-26); 3: Auction (2026-12-12)
 
 SEATS = ("N", "E", "S", "W")
 STRAINS = "SHDCN"
@@ -75,7 +77,7 @@ _CONTRACT_RE = re.compile(r"^([1-7])(NT|N|[SHDC])(XX|X)?$")
 _CARD_RE = re.compile(r"^[SHDC][AKQJT2-9]$")
 _EVENT_DATE_RE = re.compile(r"\s*[—–-]\s*\d{4}-\d{2}-\d{2}\s*$")
 _RESULT_COLUMNS = (
-    "board_number,contract,declarer,tricks,ns_score,dealer,vulnerability,deal_pbn,play_pbn,"
+    "board_number,contract,declarer,tricks,ns_score,dealer,vulnerability,deal_pbn,play_pbn,auction_pbn,"
     "participant_id,participant:challenge_participants!participant_id("
     "id,display_name,participant_type,robot_name,user_id,join_order)"
 )
@@ -163,6 +165,19 @@ def _most_common(values: Iterable[Any]) -> Any:
     return counted.most_common(1)[0][0] if counted else None
 
 
+def auction_text(auction: Any, brill_pbn: Any) -> Optional[str]:
+    """A stored Brill auction as calls from the dealer, space separated: 'P 1C X 1H P ...'
+    (P, X, XX, 1C..7N; alert notes dropped). None when the table has no auction."""
+    text, _ = brill_pbn._format_auction(auction)
+    calls = []
+    for token in text.split():
+        if re.fullmatch(r"=\d+=", token):
+            continue
+        token = token.upper()
+        calls.append({"PASS": "P"}.get(token, token.replace("NT", "N")))
+    return " ".join(calls) or None
+
+
 def tournament_board_rows(
     tournament: Dict[str, Any],
     results: Sequence[Dict[str, Any]],
@@ -242,6 +257,7 @@ def tournament_board_rows(
             "Tricks": tricks,
             "Score_NS": int(result["ns_score"]),
             "Lead": lead,
+            "Auction": auction_text(result.get("auction_pbn"), brill_pbn),
         })
     return rows
 
@@ -253,6 +269,7 @@ _ROW_SCHEMA = {
     "Site_Rank": pl.Int32, "PBN": pl.String, "Dealer": pl.String, "Vul": pl.String,
     "Contract": pl.String, "BidLvl": pl.Int32, "BidSuit": pl.String, "Dbl": pl.String,
     "Declarer_Direction": pl.String, "Tricks": pl.Int32, "Score_NS": pl.Int32, "Lead": pl.String,
+    "Auction": pl.String,
 }
 
 
@@ -743,7 +760,7 @@ def load_dataset() -> Dict[str, Any]:
     if not dataset_exists():
         raise FileNotFoundError(f"No Brill Elo dataset in {CACHE_DIR}. Run build_brill_elo_parquets.py.")
     return {
-        "boards": add_bidding_scores(pl.read_parquet(BOARDS_PATH)),
+        "boards": brill_deviations.add_deviation_flags(add_bidding_scores(pl.read_parquet(BOARDS_PATH))),
         "sessions": pl.read_parquet(SESSIONS_PATH),
         "metadata": read_metadata(),
     }
@@ -782,7 +799,16 @@ RANKINGS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "Par": ("Par_Rank", (
         "Par_Rank", "Par_Rate_vs_Field", "Par_Rate_vs_Field_HW", "Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct",
         "Sacrifice_Rate_Pct", "Par_Score_Rate_Pct", "Par_Diff_Avg")),
+    "Off-system calls": ("OffSys_Rank", (
+        "OffSys_Rank", "OffSys_Per_100", "OffSys_Boards", "Boards_Bid", "OffSys_Pct", "OffSys_Pct_Effect",
+        "OffSys_Pct_Effect_HW", "OffSys_IMP_Effect", "OffSys_IMP_Effect_HW", "OffSys_Bid_IMP_Effect",
+        "OffSys_Bid_IMP_Effect_HW", "OffSys_Par_IMP_Effect", "OffSys_Par_IMP_Effect_HW")),
 }
+OFFSYS_COLUMNS = (
+    "OffSys_Rank", "OffSys_Per_100", "OffSys_Boards", "Boards_Bid", "OffSys_Pct",
+    "OffSys_Pct_Effect", "OffSys_Pct_Effect_HW", "OffSys_IMP_Effect", "OffSys_IMP_Effect_HW",
+    "OffSys_Bid_IMP_Effect", "OffSys_Bid_IMP_Effect_HW", "OffSys_Par_IMP_Effect", "OffSys_Par_IMP_Effect_HW",
+)
 # ACBL-equivalent Elo (estimate). Morty AI, a Brill entrant, was measured on ACBL deals (2026-12-06 pilot of
 # 20 ACBL players): its bidding with average human card play scores like an ACBL player rated 1547 (95% range
 # 1530 to 1563); with its own declarer play credited, 1555. Both Elo systems use the logistic 400 curve on board
@@ -826,6 +852,7 @@ LEADERBOARD_COLUMNS = (
     "Bidding_Rank", "Bid_IMP_Avg", "Bid_IMP_HW", "Bid_Pct", "Field_Contract_Rate_Pct",
     "Par_Rank", "Par_Rate_vs_Field", "Par_Rate_vs_Field_HW", "Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct", "Sacrifice_Rate_Pct",
     "Par_Score_Rate_Pct", "Par_Diff_Avg",
+    *OFFSYS_COLUMNS,
     "Last_Played", "Elo_Raw", "Player_ID",
 )
 METRIC_DEFINITIONS = {
@@ -881,6 +908,24 @@ METRIC_DEFINITIONS = {
                           "the share that are the par sacrifice.",
     "Par_Score_Rate_Pct": "Share of boards where the actual score was at least par.",
     "Par_Diff_Avg": "Mean of actual score minus par score.",
+    "OffSys_Per_100": "Off-system calls: boards with at least one call by the entrant far outside the Brill "
+                      "daily's system (GIB-BBO 2/1, the robots' card), per 100 boards the entrant bid. Only clear "
+                      "cases are flagged, for example a 1NT opening with 13 HCP or 19+, a strong 2C opening on a "
+                      "weak hand, a weak two with 13+ HCP; the rules are listed in the FAQ. Boards of the Declare "
+                      "only and Defend only series are left out (the robots bid there). Lower is closer to the card.",
+    "OffSys_Boards": "Boards with an off-system call.",
+    "Boards_Bid": "Boards where the entrant did the bidding (all but the Declare only and Defend only series).",
+    "OffSys_Pct": "Mean board matchpoint percentage against the field on the boards with an off-system call.",
+    "OffSys_Pct_Effect": "Score effect: OffSys_Pct minus the entrant's mean percentage on the boards they bid "
+                         "without an off-system call. Negative means the deviations lost.",
+    "OffSys_Pct_Effect_HW": "95% range of OffSys_Pct_Effect (plus or minus). With a few flagged boards it is wide.",
+    "OffSys_IMP_Effect": "The same effect in cross-IMPs per board against the field.",
+    "OffSys_IMP_Effect_HW": "95% range of OffSys_IMP_Effect (plus or minus).",
+    "OffSys_Bid_IMP_Effect": "The same effect in Bid_IMP_NS (the final contract scored double dummy against the "
+                             "other tables' contracts), so card play drops out.",
+    "OffSys_Bid_IMP_Effect_HW": "95% range of OffSys_Bid_IMP_Effect (plus or minus).",
+    "OffSys_Par_IMP_Effect": "The same effect in IMPs of the actual score against the double-dummy par score.",
+    "OffSys_Par_IMP_Effect_HW": "95% range of OffSys_Par_IMP_Effect (plus or minus).",
 }
 
 
@@ -1052,6 +1097,7 @@ def leaderboard(
         _pct(pl.col("Is_Sacrifice").filter(declares & pl.col("Sacrifice_Opportunity"))).alias("Sacrifice_Rate_Pct"),
         _pct(pl.col("Is_Par_Score")).alias("Par_Score_Rate_Pct"),
         pl.col("Par_Diff_NS").cast(pl.Float64).mean().round(1).alias("Par_Diff_Avg"),
+        *brill_deviations.summary_aggregations(),
     )
     table = played.join(quality, on="Player_ID", how="left")
 
@@ -1067,6 +1113,7 @@ def leaderboard(
         _rank("Lead_Cost_vs_Field", "Leader_Rank", descending=False),
         _rank("Bid_IMP_Avg", "Bidding_Rank"),
         _rank("Par_Rate_vs_Field", "Par_Rank"),
+        _rank("OffSys_Per_100", "OffSys_Rank", descending=False),
     )
     table = acbl_equivalent(table, sessions)
     return table.select(LEADERBOARD_COLUMNS).sort("Elo_Rank", "Player_Name")
@@ -1136,6 +1183,17 @@ def player_event_boards(boards: pl.DataFrame, tournament_id: str, player_id: str
             "Tricks", "DD_Tricks", "DD_Tricks_Diff", "Lead", "DD_Lead_Cost",
             "Score_NS", "ParScore_NS", "ParContracts",
             pl.col("Pct_NS").round(1), pl.col("IMP_NS").round(2),
-            "Bid_Score_NS", pl.col("Bid_IMP_NS").round(2), "Is_Field_Contract", "PBN",
+            "Bid_Score_NS", pl.col("Bid_IMP_NS").round(2), "Is_Field_Contract", "Auction",
+            pl.col("OffSys_Rules").alias("Off_System"), "PBN",
         )
     )
+
+
+def player_offsys_boards(boards: pl.DataFrame, player_id: str) -> pl.DataFrame:
+    """One player's boards with an off-system call, newest first, with a postmortem link."""
+    return brill_deviations.flagged_boards(boards, player_id).with_columns(
+        pl.format(
+            "{}/?tournament={}&entrant={}", pl.lit(POSTMORTEM_URL), pl.col("tournament_id"),
+            pl.col("Player_Name").map_elements(urllib.parse.quote, return_dtype=pl.String),
+        ).alias("Postmortem_URL"),
+    ).drop("Player_Name", "Player_ID", "tournament_id")

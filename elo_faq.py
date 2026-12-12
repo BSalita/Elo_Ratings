@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import Dict, List, Tuple
 
+import brill_deviations
+
 FAQ_LINK = "?page=faq"
 BACK_LINK = "./"
 
@@ -119,6 +121,22 @@ _BRILL: List[Section] = [
          "of every auction."),
         ("wins", "What does Wins count?",
          "Events where Brill's own site ranked the player first."),
+        ("off-system", "What is an off-system call, and how is its effect measured?",
+         "Your partner and opponents are GIB-BBO robots playing 2/1, so they read your calls by that card. "
+         "A call is **off-system** when your hand is far outside what the call shows on that card. Only clear "
+         "cases count: each rule's bound is the card's range widened by a margin, so a 14-count 1NT, a "
+         "five-card weak two in third seat or a four-card major opening is never flagged. Only your own "
+         "calls are checked, and only in positions whose meaning is not in doubt (an opening or a pass in "
+         "opening position, your first response to partner's uncontested opening, a 1NT overcall directly "
+         "over a one-level opening). The Declare only and Defend only series are left out, because the "
+         "robots bid for you there.\n\n"
+         + "\n".join(f"- **{rule}**: the card says {card}; flagged: {flagged}."
+                     for rule, (card, flagged) in brill_deviations.RULES.items())
+         + "\n\nThe **effect** of a flagged board is its score against the field on that board minus your "
+         "average on the boards you bid without a flag: as matchpoint percentage (OffSys_Pct_Effect), "
+         "cross-IMPs, the contract alone scored double dummy against the other tables' contracts "
+         "(OffSys_Bid_IMP_Effect), and IMPs against double-dummy par. A negative effect means the deviations "
+         "lost. With a handful of flagged boards the 95% range (_HW) is wide, so read the sign with care."),
     ]),
     ("Data", [
         ("source", "Where does the data come from, and how often is it updated?",

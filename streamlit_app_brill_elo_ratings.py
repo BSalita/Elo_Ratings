@@ -73,6 +73,7 @@ RANKING_TITLES = {
     "Bidding": "Best Bidders",
     "Opening Lead": "Best Opening Leaders",
     "Par": "Par Rankings",
+    "Off-system calls": "Off-System Calls (closest to the card first)",
 }
 RANKING_NOTES = {
     "Elo": ("Elo", "ACBL_Elo_Est", "Avg_Pct", "Avg_IMP", "Wins"),
@@ -82,6 +83,8 @@ RANKING_NOTES = {
     "Opening Lead": ("Lead_Cost_vs_Field", "Lead_Cost_vs_Field_HW", "Lead_Cost_Avg", "Lead_Best_Pct"),
     "Par": ("Par_Rate_vs_Field", "Par_Rate_vs_Field_HW", "Par_Contract_Rate_Pct", "Par_Suit_Rate_Pct",
             "Sacrifice_Rate_Pct", "Par_Score_Rate_Pct", "Par_Diff_Avg"),
+    "Off-system calls": ("OffSys_Per_100", "Boards_Bid", "OffSys_Pct", "OffSys_Pct_Effect", "OffSys_IMP_Effect",
+                         "OffSys_Bid_IMP_Effect", "OffSys_Par_IMP_Effect"),
 }
 
 # URL query param -> sidebar widget session state.
@@ -269,6 +272,31 @@ def _metric_card(column, label: str, value: str) -> None:
 # -------------------------------
 # Player detail
 # -------------------------------
+def _signed(value: Any, digits: int, unit: str = "") -> str:
+    return "n/a" if value is None or pd.isna(value) else f"{float(value):+.{digits}f}{unit}"
+
+
+def _show_offsys_boards(boards: pl.DataFrame, row: Any, player_id: str, key_suffix: str) -> None:
+    """The player's off-system calls in the selection: summary line and the flagged boards."""
+    flagged = elo_brill.player_offsys_boards(boards, player_id)
+    bid = row.get("Boards_Bid")
+    if flagged.is_empty():
+        st.caption(f"**Off-system calls:** none in {bid if bid is not None else 0} boards bid: no call by this "
+                   "entrant was far outside the Brill daily's system (GIB-BBO 2/1) in the selected events.")
+        return
+    st.markdown(f"##### Off-system calls: {flagged.height} of {bid} boards bid")
+    st.caption(
+        f"**{row.get('OffSys_Per_100')} per 100 boards.** On these boards the entrant scored "
+        f"{row.get('OffSys_Pct')}% against the field; against their other boards that is "
+        f"{_signed(row.get('OffSys_Pct_Effect'), 1, ' points')} (±{row.get('OffSys_Pct_Effect_HW')}), "
+        f"{_signed(row.get('OffSys_IMP_Effect'), 2)} IMPs a board against the field, "
+        f"{_signed(row.get('OffSys_Bid_IMP_Effect'), 2)} on the contract alone (double dummy) and "
+        f"{_signed(row.get('OffSys_Par_IMP_Effect'), 2)} against par. "
+        "**Why** gives the hand and the card's range; the rules are in the FAQ."
+    )
+    _detail_grid(flagged, key=f"brill_offsys_{_aggrid_key_part(player_id)}_{key_suffix}")
+
+
 def _show_player_history(sessions: pl.DataFrame, boards: pl.DataFrame, row: Any, key_suffix: str) -> None:
     player_id = str(row.get("Player_ID"))
     player_name = row.get("Player_Name", "Unknown")
@@ -278,6 +306,7 @@ def _show_player_history(sessions: pl.DataFrame, boards: pl.DataFrame, row: Any,
     if history.is_empty():
         st.info("No events in the current selection.")
         return
+    _show_offsys_boards(boards, row, player_id, key_suffix)
     st.caption(
         f"{history.height} events. Pct is the mean board matchpoint percentage against the other tables, "
         "Site_Rank is Brill's own final rank, Pct_Rank ranks the field by Pct. "
