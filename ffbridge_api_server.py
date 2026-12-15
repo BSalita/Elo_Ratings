@@ -1,4 +1,4 @@
-"""First-party REST API for persisted FFBridge Elo reports."""
+"""First-party REST API for persisted FFBridge Elo reports, and the read-only Brill Elo routes (brill_api, /brill/*)."""
 
 from __future__ import annotations
 
@@ -12,14 +12,17 @@ from typing import Annotated
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, BeforeValidator, Field
 
+import brill_api
 import ffbridge_board_service as boards
 import ffbridge_report_service as reports
 import ffbridge_session_ranking_service as rankings
 from streamlitlib.memory_usage import get_memory_usage_dict
 
 
-FFBRIDGE_API_BUILD_TAG = "2026-11-15-foresight-columns"
-app = FastAPI(title="FFBridge Elo API", version="1.6.0")
+FFBRIDGE_API_BUILD_TAG = "2026-12-15-brill-elo-routes"
+app = FastAPI(title="FFBridge Elo API", version="1.7.0")
+# Brill Elo (brill-elo.7nt.info) reads the dataset the Brill Elo app builds in BRILL_ELO_CACHE_DIR.
+app.include_router(brill_api.router)
 
 
 def _optional_player_id(value: object) -> str | None:
@@ -68,6 +71,7 @@ def _warm_dataset() -> None:
 @app.on_event("startup")
 def _startup() -> None:
     threading.Thread(target=_warm_dataset, name="ffbridge-api-warmup", daemon=True).start()
+    threading.Thread(target=brill_api.warm, name="brill-elo-api-warmup", daemon=True).start()
 
 
 @app.get("/health")
