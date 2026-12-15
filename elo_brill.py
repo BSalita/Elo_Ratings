@@ -974,7 +974,7 @@ METRIC_DEFINITIONS = {
                       "daily's system (GIB-BBO 2/1, the robots' card), per 100 boards the entrant bid. Only clear "
                       "cases are flagged, for example a 1NT opening with 13 HCP or 19+, a strong 2C opening on a "
                       "weak hand, a weak two with 13+ HCP; the rules are listed in the FAQ. Boards of the Declare "
-                      "only and Defend only series are left out (the robots bid there). Lower is closer to the card.",
+                      "only and Defend only series are left out (the robots bid there). Ranked most frequent first; lower is closer to the card.",
     "OffSys_Boards": "Boards with an off-system call.",
     "Boards_Bid": "Boards where the entrant did the bidding (all but the Declare only and Defend only series).",
     "OffSys_Pct": "Mean board matchpoint percentage against the field on the boards with an off-system call.",
@@ -1182,7 +1182,7 @@ def leaderboard(
         _rank("Lead_Cost_vs_Field", "Leader_Rank", descending=False),
         _rank("Bid_IMP_Avg", "Bidding_Rank"),
         _rank("Par_Rate_vs_Field", "Par_Rank"),
-        _rank("OffSys_Per_100", "OffSys_Rank", descending=False),
+        _rank("OffSys_Per_100", "OffSys_Rank"),  # most off-system calls first (user, 2026-12-15)
     )
     table = acbl_equivalent(table, sessions)
     return table.select(LEADERBOARD_COLUMNS).sort("Elo_Rank", "Player_Name")

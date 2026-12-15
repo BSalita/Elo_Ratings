@@ -74,7 +74,7 @@ RANKING_TITLES = {
     "Bidding": "Best Bidders",
     "Opening Lead": "Best Opening Leaders",
     "Par": "Par Rankings",
-    "Off-system calls": "Off-System Calls (closest to the card first)",
+    "Off-system calls": "Off-System Calls (most frequent first)",
 }
 RANKING_NOTES = {
     "Elo": ("Elo", "ACBL_Elo_Est", "Avg_Pct", "Avg_IMP", "Wins"),
