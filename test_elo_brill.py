@@ -252,6 +252,27 @@ class LeaderboardTests(unittest.TestCase):
         ordered = elo_brill.order_for_ranking(table, "Off-system calls")
         self.assertEqual(ordered.columns[:4], ["OffSys_Rank", "Player_Name", "Type", "OffSys_Per_100"])
 
+    def test_exclude_psych_rerates_only_entrants_with_flagged_boards(self) -> None:
+        # Board 1 (a 12-count 1NT) is flagged for everyone in the fixture; flag it for ann only.
+        boards = self.boards.with_columns((pl.col("Is_OffSys") & (pl.col("Player_ID") == "H:ann")).alias("Is_OffSys"))
+        _, plain = elo_brill.rated_selection(boards)
+        _, excluded = elo_brill.rated_selection(boards, exclude_psych=True)
+        self.assertTrue(plain.equals(elo_brill.rate_sessions(elo_brill.session_table(boards))))
+        others = pl.col("Player_ID") != "H:ann"
+        self.assertTrue(plain.filter(others).equals(excluded.filter(others)))     # bob and the robot do not move
+        ann0 = plain.filter(~others).row(0, named=True)
+        ann1 = excluded.filter(~others).row(0, named=True)
+        self.assertEqual((ann0["Boards"], ann1["Boards"]), (3, 2))
+        # ann's flagged board was her best (100%); without it her score is 87.5%, against the same field.
+        self.assertAlmostEqual(ann1["Pct"], 87.5)
+        self.assertEqual(ann1["Field_Elo"], ann0["Field_Elo"])
+        self.assertLess(ann1["Elo_After"], ann0["Elo_After"])
+        self.assertAlmostEqual(ann1["Elo_After"], elo_brill.calculate_elo_from_percentage(
+            ann0["Elo_Before"], 87.5, ann0["Field_Elo"], k_factor=elo_brill.K_FACTOR * 2 / 3))
+        # nothing flagged: unchanged
+        none = self.boards.with_columns(pl.lit(False).alias("Is_OffSys"))
+        self.assertTrue(elo_brill.rated_selection(none)[1].equals(elo_brill.rated_selection(none, exclude_psych=True)[1]))
+
     def test_min_games_drops_players_before_ranking(self) -> None:
         self.assertTrue(elo_brill.leaderboard(self.boards, self.sessions, self.scale, min_games=2).is_empty())
 

@@ -673,6 +673,51 @@ def rate_sessions(sessions: pl.DataFrame, k_factor: float = K_FACTOR) -> pl.Data
     ).with_columns((pl.col("Elo_After") - pl.col("Elo_Before")).alias("Elo_Delta"))
 
 
+def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor: float = K_FACTOR) -> pl.DataFrame:
+    """sessions with each entrant who made an off-system call (Is_OffSys, the "psych bids") re-rated without
+    those boards; everyone else's rows are returned unchanged.
+
+    The re-rated entrant keeps the field it met in each event (Field_Elo of the replay over all boards), so the
+    other entrants' ratings, robots included, do not move: only the entrant's own score leaves the flagged boards
+    out. An event whose boards were all flagged drops out of that entrant's history. Pct_Rank, IMP_Rank and
+    Field_Size still describe the event as played.
+    """
+    flagged = boards.filter(pl.col("Is_OffSys"))["Player_ID"].unique()
+    if flagged.is_empty():
+        return sessions
+    ids = flagged.implode()
+    clean = boards.filter(pl.col("Player_ID").is_in(ids) & ~pl.col("Is_OffSys")).group_by(
+        "tournament_id", "Player_ID").agg(
+        pl.len().cast(pl.Int32).alias("Boards"),
+        pl.col("Pct_NS").mean().alias("Pct"),
+        pl.col("IMP_NS").mean().alias("IMP"),
+        pl.col("Score_NS").sum().alias("Score"),
+    )
+    redo = (
+        sessions.filter(pl.col("Player_ID").is_in(ids))
+        .drop("Boards", "Pct", "IMP", "Score", "Elo_Before", "Elo_After", "Elo_Delta")
+        .join(clean, on=["tournament_id", "Player_ID"], how="inner")
+        .sort("Event_Time", "tournament_id")
+    )
+    ratings: Dict[str, float] = {}
+    before: List[float] = []
+    after: List[float] = []
+    for player, pct, played, in_event, field in redo.select(
+            "Player_ID", "Pct", "Boards", "Boards_In_Event", "Field_Elo").iter_rows():
+        rating = ratings.get(player, DEFAULT_ELO)
+        before.append(rating)
+        if pct is not None and field is not None:
+            rating = calculate_elo_from_percentage(rating, pct, field, k_factor=k_factor * played / in_event)
+            ratings[player] = rating
+        after.append(rating)
+    redo = redo.with_columns(
+        pl.Series("Elo_Before", before, dtype=pl.Float64),
+        pl.Series("Elo_After", after, dtype=pl.Float64),
+    ).with_columns((pl.col("Elo_After") - pl.col("Elo_Before")).alias("Elo_Delta"))
+    return pl.concat([sessions.filter(~pl.col("Player_ID").is_in(ids)), redo.select(sessions.columns)]).sort(
+        "Event_Time", "tournament_id", "Pct_Rank", "Player_ID")
+
+
 # ---------------------------------------------------------------------------
 # Build and load
 # ---------------------------------------------------------------------------
@@ -973,16 +1018,23 @@ def rated_selection(
     boards: pl.DataFrame,
     event_type_choice: str = ALL_EVENTS,
     scoring: str = "All",
+    exclude_psych: bool = False,
 ) -> Tuple[pl.DataFrame, pl.DataFrame]:
     """(boards, sessions) of one event series and scoring, with Elo replayed
     over those events alone.
 
     An MP-only or IMP-only rating is its own rating: it never sees the other
     events. Filtering the all-event sessions instead would show the all-event
-    rating as it stood after the player's last selected event.
+    rating as it stood after the player's last selected event. With
+    exclude_psych, entrants with off-system calls are re-rated without those
+    boards (exclude_psych_boards); the boards returned are all of them, so the
+    skill columns still count every board.
     """
     selected = filter_frame(boards, event_type_choice, scoring)
-    return selected, rate_sessions(session_table(selected))
+    sessions = rate_sessions(session_table(selected))
+    if exclude_psych:
+        sessions = exclude_psych_boards(selected, sessions)
+    return selected, sessions
 
 
 def elo_scale(sessions: pl.DataFrame, min_games: int = SCALE_MIN_GAMES) -> Tuple[float, float]:

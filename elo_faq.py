@@ -137,6 +137,13 @@ _BRILL: List[Section] = [
          "cross-IMPs, the contract alone scored double dummy against the other tables' contracts "
          "(OffSys_Bid_IMP_Effect), and IMPs against double-dummy par. A negative effect means the deviations "
          "lost. With a handful of flagged boards the 95% range (_HW) is wide, so read the sign with care."),
+        ("exclude-psych", "What does \"Exclude psych bids\" do?",
+         "It removes from the Elo ratings the boards with an off-system call: a call far outside the GIB 2/1 card "
+         "the Brill robots play (see the question above for the exact list). It is ticked by default. Only the "
+         "entrant who made the call is re-rated, from their other boards and against the same field they met, "
+         "so nobody else's rating moves; an event where every board was flagged drops out of that entrant's "
+         "history. The other columns (Avg_Pct, the skill rankings, the off-system figures) still count every "
+         "board. Untick it to rate every board as played."),
     ]),
     ("Data", [
         ("source", "Where does the data come from, and how often is it updated?",

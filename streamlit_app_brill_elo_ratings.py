@@ -48,6 +48,7 @@ from elo_common import (
     apply_aggrid_sort_model,
     apply_app_theme,
     apply_sort_model_to_grid_options,
+    coerce_bool,
     coerce_int,
     coerce_numeric_columns,
     current_leaderboard_sort,
@@ -96,6 +97,7 @@ BRILL_URL_PARAMS = {
     "name": {"session_key": "brill_name_filter", "parser": str, "default": ""},
     "date_range": {"session_key": "brill_date_range", "parser": str, "valid_values": elo_brill.DATE_RANGE_OPTIONS, "default": "All time"},
     "min_games": {"session_key": "brill_min_games", "parser": coerce_int(1, 100), "default": DEFAULT_MIN_GAMES},
+    "exclude_psych": {"session_key": "brill_exclude_psych", "parser": coerce_bool, "default": True},
 }
 
 _URL_CELL_RENDERER = JsCode("""
@@ -137,10 +139,11 @@ def _load_dataset(built_at: str) -> Dict[str, Any]:
     return {**dataset, "scale": elo_brill.elo_scale(dataset["sessions"])}
 
 
-@st.cache_resource(show_spinner=False, max_entries=24)
-def _rated_selection(built_at: str, event_choice: str, scoring: str) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Boards and sessions of one event series and scoring, Elo replayed over them alone."""
-    return elo_brill.rated_selection(_load_dataset(built_at)["boards"], event_choice, scoring)
+@st.cache_resource(show_spinner=False, max_entries=48)
+def _rated_selection(built_at: str, event_choice: str, scoring: str, exclude_psych: bool) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Boards and sessions of one event series and scoring, Elo replayed over them alone (psych boards left out
+    of the ratings when exclude_psych)."""
+    return elo_brill.rated_selection(_load_dataset(built_at)["boards"], event_choice, scoring, exclude_psych)
 
 
 def _refresh_dataset() -> Optional[str]:
@@ -395,6 +398,14 @@ def _sidebar(event_types: List[str]) -> Dict[str, Any]:
             "Minimum Games", min_value=1, max_value=100, key="brill_min_games",
             help="Events played, in the current selection, to appear in the rankings.",
         )
+        if "brill_exclude_psych" not in st.session_state:
+            st.session_state.brill_exclude_psych = True
+        exclude_psych = st.checkbox(
+            "Exclude psych bids", key="brill_exclude_psych",
+            help="Leave out of the Elo ratings the boards where the entrant made a call far outside the GIB 2/1 "
+                 "card the Brill robots play (the off-system calls: for example a 1NT opening with 13 HCP or a "
+                 f"strong 2C on a weak hand). Only that entrant's own rating changes. [FAQ]({FAQ_LINK})",
+        )
         generate_pdf = st.button("Export Report to PDF File", width="stretch")
         st.caption("PDF uses the leaderboard's last column sort.")
         st.markdown('<p style="color: #ffc107; font-weight: 600;">Other Morty websites</p>', unsafe_allow_html=True)
@@ -411,6 +422,7 @@ def _sidebar(event_types: List[str]) -> Dict[str, Any]:
     return {
         "ranking": ranking, "player_type": player_type, "event_choice": event_choice, "scoring": scoring,
         "name_filter": name_filter, "date_range": date_range, "min_games": int(min_games),
+        "exclude_psych": bool(exclude_psych),
         "generate_pdf": generate_pdf,
     }
 
@@ -470,7 +482,8 @@ def main() -> None:
     date_from = elo_brill.date_range_start(choices["date_range"])
     # The series and scoring filters replay Elo over their own events; the date
     # range then keeps the events in the window, so Elo is as of its last event.
-    boards, sessions = _rated_selection(metadata["built_at"], choices["event_choice"], choices["scoring"])
+    boards, sessions = _rated_selection(metadata["built_at"], choices["event_choice"], choices["scoring"],
+                                        choices["exclude_psych"])
     boards = elo_brill.filter_frame(boards, date_from=date_from)
     sessions = elo_brill.filter_frame(sessions, date_from=date_from)
     table = elo_brill.leaderboard(boards, sessions, dataset["scale"], min_games=choices["min_games"])
@@ -500,6 +513,13 @@ def main() -> None:
             "means the same whichever filters are set. The **Title** column uses standard bands (≥2400 IM, "
             "≥2500 GM, ≥2600 SGM). **Elo_Raw** is the rating before scaling."
         )
+    psych = boards.filter(pl.col("Is_OffSys"))
+    if choices["exclude_psych"] and psych.height:
+        st.caption(
+            f"**Psych bids excluded:** {psych.height} boards of {psych['Player_ID'].n_unique()} entrants (calls far "
+            "outside the GIB 2/1 card) are left out of their own Elo; everyone else's rating is unchanged. The "
+            "other columns still count every board. Untick **Exclude psych bids** to rate every board."
+        )
     if ranking != "Elo":
         st.caption(
             "Every skill ranking compares each board with the **other tables on the same board**, so a player "
@@ -522,7 +542,8 @@ def main() -> None:
             rank_column = elo_brill.RANKINGS[ranking][0]
             grid_key = "brill_lb_" + "_".join(_aggrid_key_part(str(part)) for part in (
                 ranking, choices["player_type"], choices["event_choice"], choices["scoring"],
-                choices["date_range"], choices["min_games"], choices["name_filter"], metadata["built_at"],
+                choices["date_range"], choices["min_games"], choices["name_filter"], choices["exclude_psych"],
+                metadata["built_at"],
             ))
             row = _selected_row(_leaderboard_grid(shown, grid_key, rank_column))
             if row is not None:
