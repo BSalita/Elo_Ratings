@@ -1103,7 +1103,8 @@ def rated_selection(
 
 # The display scale, frozen so a player who doesn't play doesn't move (src/brill-elo-study): elo_scale of the
 # all-event replay with k_for, on the prod data of 2026-12-16 (events to 2026-12-15, 455 events). Recomputed it
-# moved every displayed Elo each day (SD 25.9 -> 24.2 on 2026-12-16). Review it by hand if the spread drifts:
+# moved every displayed Elo each day (SD 25.9 -> 24.2 on 2026-12-16). Recheck it quarterly (next 2027-03-16), and
+# change it only if the spread has drifted (every displayed number moves when it does):
 # python -c "import elo_brill as e; print(e.elo_scale(e.load_dataset()['sessions']))"
 DISPLAY_SCALE: Tuple[float, float] = (1200.78, 21.67)
 DISPLAY_SCALE_FROZEN_ON = "2026-12-16"

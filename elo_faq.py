@@ -73,7 +73,10 @@ _BRILL: List[Section] = [
          "last 60 days of events, this predicts the next event better than a fixed step, and cuts the larger "
          "day-to-day swings to less than half.\n\n"
          "The scale that turns ratings into the displayed number (1500 and 400) is fixed, not recomputed each "
-         "day, so your number only changes when you play."),
+         "day, so your number only changes when you play.\n\n"
+         "This rule and the fixed scale came in on 2026-12-16 (before, every event moved a rating by the same "
+         "step and the scale was recomputed daily). All ratings were recalculated once that day, so every "
+         "number changed then."),
         ("acbl-equivalent", "What is ACBL_Elo_Est, the estimated ACBL Elo?",
          "A rough translation of a Brill rating to the ACBL player Elo. One entrant, the robot **Morty AI**, "
          "was also measured against ACBL players: its bidding, played out as average club and tournament "
