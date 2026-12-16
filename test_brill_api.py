@@ -208,3 +208,59 @@ class BrillApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BrillApiShadowTests(unittest.TestCase):
+    """shadow_robots: replay robots beside the entrants, real rows unchanged."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import brill_deviations
+        import brill_shadows
+        from test_brill_shadows import _raw
+
+        data = _dataset()
+        raw = pl.concat([_raw([420, 100, 200], tid) for tid in ("t1", "t2", "t3abcdef99")])
+        shadows = brill_deviations.add_deviation_flags(brill_shadows.shadow_boards(data["boards"], raw))
+        cls.data = {**data, "shadow_boards": shadows, "shadow_robots": brill_shadows.available(raw)}
+        cls.patches = [
+            mock.patch.object(brill_api, "_built_at", lambda: "shadow-" + cls.data["metadata"]["built_at"]),
+            mock.patch.object(brill_api, "_load", lambda: cls.data),
+        ]
+        for patch in cls.patches:
+            patch.start()
+        brill_api._cache.update(built_at=None, dataset=None)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        for patch in cls.patches:
+            patch.stop()
+        brill_api._cache.update(built_at=None, dataset=None)
+
+    call = BrillApiTests.call
+    get = BrillApiTests.get
+
+    def test_leaderboard_adds_the_replay_robot_and_keeps_real_rows(self) -> None:
+        plain = self.get("/brill/leaderboard", min_games="1")
+        mixed = self.get("/brill/leaderboard", min_games="1", shadow_robots="MortyAI")
+        real = [r for r in mixed["rows"] if not r["Player_ID"].startswith("S:")]
+        self.assertEqual(json.dumps(real, sort_keys=True, default=str),
+                         json.dumps(plain["rows"], sort_keys=True, default=str))
+        shadow = [r for r in mixed["rows"] if r["Player_ID"] == "S:MortyAI"]
+        self.assertEqual(len(shadow), 1)
+        self.assertEqual(shadow[0]["Type"], "Robot (replay)")
+        self.assertEqual(mixed["players_ranked"], plain["players_ranked"])
+        self.assertIn("shadow_note", mixed)
+        self.assertEqual(mixed["filters"]["shadow_robots"], ["Morty AI (replay)"])
+
+    def test_player_and_event_find_the_replay_robot(self) -> None:
+        answer = self.get("/brill/player", player="Morty AI (replay)", min_games="1", shadow_robots="all")
+        self.assertEqual(answer["player_id"], "S:MortyAI")
+        self.assertEqual(answer["events_in_selection"], 3)
+        event = self.get("/brill/event", tournament="t1", player="S:MortyAI", shadow_robots="MortyAI")
+        self.assertIn("Morty AI (replay)", [r["Player_Name"] for r in event["standings"]])
+        self.assertEqual(len(event["boards"]), 3)
+        self.assertEqual(event["field_size"], 3)
+
+    def test_unknown_shadow_robot_is_refused(self) -> None:
+        self.get("/brill/leaderboard", 422, min_games="1", shadow_robots="Nobody")

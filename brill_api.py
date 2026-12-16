@@ -14,6 +14,11 @@ Routes (prefix /brill):
   GET  /event            one event's standings, and one entrant's boards in it
   GET  /offsys-boards    boards with an off-system call (one entrant's, or the field's)
   POST /sql              DuckDB SELECT over the selection's boards, sessions and leaderboard
+
+shadow_robots (leaderboard, player, event, offsys-boards, sql): replay robots to show beside the entrants
+(brill_shadows.py), comma-separated: MortyAI, MortyAINovel (or "all"). They are scored against the real field and
+rated against the real entrants' ratings; every real row is the same with or without them, and their ranks are
+the places they would have had. None by default, as on the page.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ import polars as pl
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+import brill_shadows
 import elo_brill
 
 # Full paths, not a prefix: MortyBridgeMCP's drift and coverage tests read the route strings.
@@ -58,10 +64,10 @@ _cache: Dict[str, Any] = {"built_at": None, "dataset": None, "selections": Order
 # ---------------------------------------------------------------------------
 
 def _built_at() -> str:
-    """built_at of the dataset on disk (the cache key)."""
+    """Version of the dataset on disk (the cache key): built_at and the shadow robots file's time."""
     if not elo_brill.dataset_exists():
         raise FileNotFoundError(f"No Brill Elo dataset in {elo_brill.CACHE_DIR}.")
-    return elo_brill.read_metadata()["built_at"]
+    return elo_brill.dataset_version()
 
 
 def _load() -> Dict[str, Any]:
@@ -107,15 +113,33 @@ def _check_filters(sessions: pl.DataFrame, event: str, scoring: str) -> None:
             raise ValueError(f"Unknown event {event!r}. Event series: {[elo_brill.ALL_EVENTS, *sorted(known)]}")
 
 
-def selection(event: str, scoring: str, exclude_psych: bool) -> Tuple[pl.DataFrame, pl.DataFrame]:
-    """(boards, sessions) of one event series and scoring, Elo replayed over them (elo_brill.rated_selection)."""
+def shadow_ids(text: Optional[str]) -> Tuple[str, ...]:
+    """Player_IDs of the replay robots named (comma-separated short names, names or ids; "all" for every one)."""
+    known = [pid for pid, _, _ in dataset().get("shadow_robots", [])]
+    if not text or not text.strip():
+        return ()
+    if text.strip().casefold() == "all":
+        return tuple(known)
+    picked = brill_shadows.parse_ids(text, known)
+    unknown = [v.strip() for v in text.split(",") if v.strip() and not brill_shadows.parse_ids(v, known)]
+    if unknown:
+        names = [brill_shadows.SHADOW_ROBOTS.get(pid, {}).get("short", pid) for pid in known]
+        raise ValueError(f"Unknown shadow_robots {unknown}; available: {names} or 'all'")
+    return picked
+
+
+def selection(event: str, scoring: str, exclude_psych: bool,
+              shadows: Tuple[str, ...] = ()) -> Tuple[pl.DataFrame, pl.DataFrame]:
+    """(boards, sessions) of one event series and scoring, Elo replayed over them (elo_brill.rated_selection),
+    with the replay robots in shadows beside the entrants."""
     data = dataset()
     _check_filters(data["sessions"], event, scoring)
-    key = (event, scoring, bool(exclude_psych))
+    key = (event, scoring, bool(exclude_psych), tuple(shadows))
     with _lock:
         kept = _cache["selections"]
         if key not in kept:
-            kept[key] = elo_brill.rated_selection(data["boards"], event, scoring, bool(exclude_psych))
+            kept[key] = elo_brill.rated_selection(data["boards"], event, scoring, bool(exclude_psych),
+                                                  shadow_boards=data.get("shadow_boards"), shadows=tuple(shadows))
             while len(kept) > _SELECTIONS_KEPT:
                 kept.popitem(last=False)
         kept.move_to_end(key)
@@ -138,12 +162,15 @@ def windowed(frame: pl.DataFrame, first: Optional[str], last: Optional[str]) -> 
 
 
 def view(event: str, scoring: str, date_range: str, date_from: Optional[str], date_to: Optional[str],
-         exclude_psych: bool) -> Tuple[pl.DataFrame, pl.DataFrame, Dict[str, Any]]:
+         exclude_psych: bool, shadow_robots: Optional[str] = None) -> Tuple[pl.DataFrame, pl.DataFrame, Dict[str, Any]]:
     """(boards, sessions, filters) as the page shows them: the selection, then the date window."""
     first, last = date_window(date_range, date_from, date_to)
-    boards, sessions = selection(event, scoring, exclude_psych)
+    shadows = shadow_ids(shadow_robots)
+    boards, sessions = selection(event, scoring, exclude_psych, shadows)
     filters = {"event": event, "scoring": scoring, "date_from": first, "date_to": last,
                "exclude_psych": bool(exclude_psych)}
+    if shadows:
+        filters["shadow_robots"] = [brill_shadows.SHADOW_ROBOTS.get(pid, {}).get("name", pid) for pid in shadows]
     return windowed(boards, first, last), windowed(sessions, first, last), filters
 
 
@@ -157,6 +184,14 @@ def leaderboard_table(boards: pl.DataFrame, sessions: pl.DataFrame, min_games: i
 
 def _norm(text: Any) -> str:
     return re.sub(r"[^0-9a-z]+", "", str(text or "").casefold())
+
+
+def known_entrants(sessions: pl.DataFrame) -> pl.DataFrame:
+    """All real entrants' sessions plus the replay robots in sessions, to look a player up in."""
+    shadows = sessions.filter(brill_shadows.shadow_flag())
+    full = dataset()["sessions"]
+    return pl.concat([full, shadows.select([c for c in full.columns if c in shadows.columns])],
+                     how="diagonal_relaxed") if shadows.height else full
 
 
 def resolve_player(sessions: pl.DataFrame, player: str) -> Dict[str, Any]:
@@ -195,7 +230,7 @@ def resolve_tournament(sessions: pl.DataFrame, tournament: str) -> Dict[str, Any
     text = (tournament or "").strip()
     if not text:
         raise ValueError("tournament is required")
-    events = sessions.group_by("tournament_id").agg(
+    events = sessions.filter(~brill_shadows.shadow_flag()).group_by("tournament_id").agg(
         pl.col("Event").first(), pl.col("Event_Type").first(), pl.col("Scoring").first(),
         pl.col("Date").first(), pl.col("Event_Time").first(), pl.col("Boards_In_Event").first(),
         pl.col("Field_Size").first(),
@@ -251,6 +286,9 @@ def dataset_info() -> Dict[str, Any]:
         "robots": players.filter(pl.col("Player_Type") == elo_brill.ROBOT).height,
         "event_series": event_types(sessions),
         "rankings": list(elo_brill.RANKINGS),
+        "shadow_robots": [
+            {"shadow_robots": brill_shadows.SHADOW_ROBOTS.get(pid, {}).get("short", pid), "name": name,
+             "player_id": pid, "model": model} for pid, name, model in data.get("shadow_robots", [])],
         "date_ranges": list(elo_brill.DATE_RANGE_OPTIONS),
         "elo_scale": {"mean_raw": round(data["scale"][0], 2), "sd_raw": round(data["scale"][1], 2),
                       "shown_as": "1500 + 400 z", "set_by_players_with_events": elo_brill.SCALE_MIN_GAMES},
@@ -279,7 +317,8 @@ def schema() -> Dict[str, Any]:
             "Pct_NS is the board matchpoint percentage against the other tables (IMP events too); IMP_NS the "
             "cross-IMPs. Bid_IMP_NS scores each table's final contract double dummy against the others'.",
             "Is_OffSys marks a board with a call far outside the GIB 2/1 card (OffSys_Rules, OffSys_Text say which).",
-            "Player_ID: H: humans (a hash of the site's account id), R: robots (the robot name).",
+            "Player_ID: H: humans (a hash of the site's account id), R: robots (the robot name), S: replay robots "
+            "(only with shadow_robots; Type 'Robot (replay)').",
         ],
         **_meta(),
     }
@@ -287,12 +326,12 @@ def schema() -> Dict[str, Any]:
 
 def leaderboard(ranking: str, event: str, scoring: str, date_range: str, date_from: Optional[str],
                 date_to: Optional[str], min_games: int, player_type: str, name: Optional[str], top_n: int,
-                exclude_psych: bool, all_columns: bool) -> Dict[str, Any]:
+                exclude_psych: bool, all_columns: bool, shadow_robots: Optional[str] = None) -> Dict[str, Any]:
     if ranking not in elo_brill.RANKINGS:
         raise ValueError(f"ranking must be one of {list(elo_brill.RANKINGS)}, got {ranking!r}")
     if player_type not in elo_brill.PLAYER_TYPE_OPTIONS:
         raise ValueError(f"player_type must be one of {list(elo_brill.PLAYER_TYPE_OPTIONS)}, got {player_type!r}")
-    boards, sessions, filters = view(event, scoring, date_range, date_from, date_to, exclude_psych)
+    boards, sessions, filters = view(event, scoring, date_range, date_from, date_to, exclude_psych, shadow_robots)
     table = leaderboard_table(boards, sessions, min_games)
     rank_column, lead = elo_brill.RANKINGS[ranking]
     shown = elo_brill.filter_players(elo_brill.order_for_ranking(table, ranking), player_type, name or "") \
@@ -300,27 +339,39 @@ def leaderboard(ranking: str, event: str, scoring: str, date_range: str, date_fr
     if not all_columns and shown.width:
         keep = [rank_column, *_IDENTITY, *lead, *(_ELO_EXTRA if ranking == "Elo" else ())]
         shown = shown.select(list(dict.fromkeys(c for c in keep if c in shown.columns)))
-    psych = boards.filter(pl.col("Is_OffSys"))
+    psych = boards.filter(pl.col("Is_OffSys") & ~brill_shadows.shadow_flag())
     return {
         "ranking": ranking,
         "rank_column": rank_column,
         "filters": {**filters, "min_games": min_games, "player_type": player_type, "name": name or None},
         "events": sessions["tournament_id"].n_unique(),
-        "players_ranked": table.height,
+        "players_ranked": table.filter(~brill_shadows.shadow_flag()).height if table.height else 0,
         "row_count": shown.height,
         "rows": rows(shown.head(top_n)),
         "truncated": shown.height > top_n,
         "psych_excluded": ({"boards": psych.height, "entrants": psych["Player_ID"].n_unique()}
                            if exclude_psych else None),
         "definitions": definitions([*lead, "Elo", "Avg_Pct", "Avg_IMP", *(_ELO_EXTRA if ranking == "Elo" else ())]),
+        **_shadow_note(filters),
         **_meta(),
     }
 
 
+def _shadow_note(filters: Dict[str, Any]) -> Dict[str, Any]:
+    if not filters.get("shadow_robots"):
+        return {}
+    return {"shadow_note": (
+        f"Type '{brill_shadows.SHADOW_TYPE}' rows are replay robots: they did not enter; their current model's calls "
+        "were replayed on the real boards and scored against the real tables, Elo replayed against the real "
+        "entrants' ratings. Their ranks are the places they would have had; every real row is unchanged. Declare "
+        "only / Defend only events are left out for them.")}
+
+
 def player_answer(player_text: str, event: str, scoring: str, date_range: str, date_from: Optional[str],
-           date_to: Optional[str], min_games: int, limit: int, exclude_psych: bool) -> Dict[str, Any]:
-    boards, sessions, filters = view(event, scoring, date_range, date_from, date_to, exclude_psych)
-    who = resolve_player(dataset()["sessions"], player_text)
+           date_to: Optional[str], min_games: int, limit: int, exclude_psych: bool,
+           shadow_robots: Optional[str] = None) -> Dict[str, Any]:
+    boards, sessions, filters = view(event, scoring, date_range, date_from, date_to, exclude_psych, shadow_robots)
+    who = resolve_player(known_entrants(sessions), player_text)
     pid = who["Player_ID"]
     history = elo_brill.player_sessions(sessions, pid).rename({"_tournament_id": "tournament_id"})
     table = leaderboard_table(boards, sessions, min_games)
@@ -335,6 +386,7 @@ def player_answer(player_text: str, event: str, scoring: str, date_range: str, d
         "events_in_selection": history.height,
         "history": rows(history.head(limit)),
         "history_truncated": history.height > limit,
+        **_shadow_note(filters),
         **_meta(),
     }
     if not row.height:
@@ -346,8 +398,9 @@ def player_answer(player_text: str, event: str, scoring: str, date_range: str, d
 
 
 def event_answer(tournament: str, player_text: Optional[str], event_type: str, scoring: str,
-          exclude_psych: bool) -> Dict[str, Any]:
-    boards, sessions = selection(event_type, scoring, exclude_psych)
+          exclude_psych: bool, shadow_robots: Optional[str] = None) -> Dict[str, Any]:
+    shadows = shadow_ids(shadow_robots)
+    boards, sessions = selection(event_type, scoring, exclude_psych, shadows)
     found = resolve_tournament(sessions, tournament)
     tid = found["tournament_id"]
     answer: Dict[str, Any] = {
@@ -358,9 +411,11 @@ def event_answer(tournament: str, player_text: Optional[str], event_type: str, s
         "date": found["Date"],
         "boards_in_event": found["Boards_In_Event"],
         "field_size": found["Field_Size"],
-        "filters": {"event": event_type, "scoring": scoring, "exclude_psych": bool(exclude_psych)},
+        "filters": {"event": event_type, "scoring": scoring, "exclude_psych": bool(exclude_psych),
+                    **({"shadow_robots": list(shadows)} if shadows else {})},
         "standings": rows(elo_brill.event_standings(sessions, tid)),
         "postmortem_url": f"{elo_brill.POSTMORTEM_URL}/?tournament={tid}",
+        **_shadow_note({"shadow_robots": shadows}),
         **_meta(),
     }
     if player_text:
@@ -371,12 +426,13 @@ def event_answer(tournament: str, player_text: Optional[str], event_type: str, s
 
 
 def offsys_boards(player_text: Optional[str], event: str, scoring: str, date_range: str,
-                  date_from: Optional[str], date_to: Optional[str], limit: int) -> Dict[str, Any]:
-    boards, _sessions, filters = view(event, scoring, date_range, date_from, date_to, False)
+                  date_from: Optional[str], date_to: Optional[str], limit: int,
+                  shadow_robots: Optional[str] = None) -> Dict[str, Any]:
+    boards, sessions, filters = view(event, scoring, date_range, date_from, date_to, False, shadow_robots)
     filters.pop("exclude_psych")
     answer: Dict[str, Any] = {"filters": filters}
     if player_text:
-        who = resolve_player(dataset()["sessions"], player_text)
+        who = resolve_player(known_entrants(sessions), player_text)
         flagged = elo_brill.player_offsys_boards(boards, who["Player_ID"])
         own = boards.filter(pl.col("Player_ID") == who["Player_ID"])
         answer.update(player_id=who["Player_ID"], player_name=who["Player_Name"], type=who["Type"],
@@ -424,9 +480,10 @@ def require_select(sql: str) -> str:
 
 
 def run_sql(sql: str, event: str, scoring: str, date_range: str, date_from: Optional[str],
-            date_to: Optional[str], min_games: int, exclude_psych: bool, limit: int) -> Dict[str, Any]:
+            date_to: Optional[str], min_games: int, exclude_psych: bool, limit: int,
+            shadow_robots: Optional[str] = None) -> Dict[str, Any]:
     cleaned = require_select(sql)
-    boards, sessions, filters = view(event, scoring, date_range, date_from, date_to, exclude_psych)
+    boards, sessions, filters = view(event, scoring, date_range, date_from, date_to, exclude_psych, shadow_robots)
     table = leaderboard_table(boards, sessions, min_games)
     con = duckdb.connect(config={"enable_external_access": "false", "threads": 4})
     try:
@@ -496,11 +553,12 @@ def brill_leaderboard(
     top_n: int = Query(DEFAULT_TOP_N, ge=1, le=MAX_TOP_N),
     exclude_psych: bool = Query(True),
     all_columns: bool = Query(False),
+    shadow_robots: Optional[str] = Query(None, description="Replay robots to add, comma-separated: MortyAI, MortyAINovel, or all"),
 ) -> dict:
     """One ranking of the Brill Elo page, with its filters."""
     return _run(leaderboard, ranking=ranking, event=event, scoring=scoring, date_range=date_range,
                 date_from=date_from, date_to=date_to, min_games=min_games, player_type=player_type, name=name,
-                top_n=top_n, exclude_psych=exclude_psych, all_columns=all_columns)
+                top_n=top_n, exclude_psych=exclude_psych, all_columns=all_columns, shadow_robots=shadow_robots)
 
 
 @router.get("/brill/player")
@@ -514,10 +572,12 @@ def brill_player(
     min_games: int = Query(DEFAULT_MIN_GAMES, ge=1, le=1000),
     limit: int = Query(DEFAULT_HISTORY_LIMIT, ge=1, le=500),
     exclude_psych: bool = Query(True),
+    shadow_robots: Optional[str] = Query(None, description="Replay robots to add, comma-separated: MortyAI, MortyAINovel, or all"),
 ) -> dict:
     """One entrant's leaderboard row and event history, newest first."""
     return _run(player_answer, player_text=player, event=event, scoring=scoring, date_range=date_range,
-                date_from=date_from, date_to=date_to, min_games=min_games, limit=limit, exclude_psych=exclude_psych)
+                date_from=date_from, date_to=date_to, min_games=min_games, limit=limit, exclude_psych=exclude_psych,
+                shadow_robots=shadow_robots)
 
 
 @router.get("/brill/event")
@@ -527,10 +587,11 @@ def brill_event(
     event: str = Query(elo_brill.ALL_EVENTS),
     scoring: str = Query("All", pattern="^(All|MP|IMP)$"),
     exclude_psych: bool = Query(True),
+    shadow_robots: Optional[str] = Query(None, description="Replay robots to add, comma-separated: MortyAI, MortyAINovel, or all"),
 ) -> dict:
     """One event's standings with Elo before and after; with player, that entrant's boards."""
     return _run(event_answer, tournament=tournament, player_text=player, event_type=event, scoring=scoring,
-                exclude_psych=exclude_psych)
+                exclude_psych=exclude_psych, shadow_robots=shadow_robots)
 
 
 @router.get("/brill/offsys-boards")
@@ -542,10 +603,11 @@ def brill_offsys_boards(
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
     limit: int = Query(DEFAULT_OFFSYS_LIMIT, ge=1, le=1000),
+    shadow_robots: Optional[str] = Query(None, description="Replay robots to add, comma-separated: MortyAI, MortyAINovel, or all"),
 ) -> dict:
     """Boards with an off-system call, newest first: one entrant's, or the whole field's."""
     return _run(offsys_boards, player_text=player, event=event, scoring=scoring, date_range=date_range,
-                date_from=date_from, date_to=date_to, limit=limit)
+                date_from=date_from, date_to=date_to, limit=limit, shadow_robots=shadow_robots)
 
 
 @router.post("/brill/sql")
@@ -559,8 +621,10 @@ def brill_sql(
     min_games: int = Query(DEFAULT_MIN_GAMES, ge=1, le=1000),
     exclude_psych: bool = Query(True),
     limit: int = Query(DEFAULT_SQL_LIMIT, ge=1, le=MAX_SQL_LIMIT),
+    shadow_robots: Optional[str] = Query(None, description="Replay robots to add, comma-separated: MortyAI, MortyAINovel, or all"),
 ) -> dict:
     """DuckDB SELECT over the selection: self (= boards), sessions and leaderboard."""
     return _run(run_sql, sql=body.sql, event=event, scoring=scoring, date_range=date_range, date_from=date_from,
-                date_to=date_to, min_games=min_games, exclude_psych=exclude_psych, limit=limit)
+                date_to=date_to, min_games=min_games, exclude_psych=exclude_psych, limit=limit,
+                shadow_robots=shadow_robots)
 

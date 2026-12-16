@@ -44,6 +44,7 @@ import numpy as np
 import polars as pl
 
 import brill_deviations
+import brill_shadows
 from elo_common import (
     DEFAULT_ELO,
     K_FACTOR,
@@ -58,6 +59,8 @@ FRAGMENT_DIR = CACHE_DIR / "boards"
 BOARDS_PATH = CACHE_DIR / "brill_boards.parquet"
 SESSIONS_PATH = CACHE_DIR / "brill_sessions.parquet"
 METADATA_PATH = CACHE_DIR / "brill_elo_metadata.json"
+# Shadow robots (brill_shadows.py): written by scripts/export_shadow_robots.py, optional.
+SHADOW_PATH = CACHE_DIR / brill_shadows.SHADOW_FILE
 
 # Bump when a fragment's columns or their meaning change; old fragments are rebuilt.
 SCHEMA_VERSION = 3  # 2: IMP_NS on the WBF table (2026-11-26); 3: Auction (2026-12-12)
@@ -821,11 +824,26 @@ def load_dataset() -> Dict[str, Any]:
     """{boards, sessions, metadata} as last built."""
     if not dataset_exists():
         raise FileNotFoundError(f"No Brill Elo dataset in {CACHE_DIR}. Run build_brill_elo_parquets.py.")
+    boards = brill_deviations.add_deviation_flags(add_bidding_scores(pl.read_parquet(BOARDS_PATH)))
+    raw = pl.read_parquet(SHADOW_PATH) if SHADOW_PATH.is_file() else pl.DataFrame(schema=brill_shadows.RAW_SCHEMA)
+    shadows = brill_shadows.shadow_boards(boards, raw)
+    if not shadows.is_empty():
+        shadows = brill_deviations.add_deviation_flags(shadows)
     return {
-        "boards": brill_deviations.add_deviation_flags(add_bidding_scores(pl.read_parquet(BOARDS_PATH))),
+        "boards": boards,
         "sessions": pl.read_parquet(SESSIONS_PATH),
         "metadata": read_metadata(),
+        "shadow_boards": shadows,
+        "shadow_robots": brill_shadows.available(raw),
     }
+
+
+def dataset_version(metadata: Optional[Dict[str, Any]] = None) -> str:
+    """Cache key of what load_dataset reads: the build's built_at, and the shadow robots file's modification time
+    (it is replaced by its own daily export, not by a rebuild)."""
+    built_at = (metadata or read_metadata())["built_at"]
+    shadow = SHADOW_PATH.stat().st_mtime_ns if SHADOW_PATH.is_file() else 0
+    return f"{built_at}|{shadow}"
 
 
 def dataset_age_hours() -> Optional[float]:
@@ -1019,6 +1037,8 @@ def rated_selection(
     event_type_choice: str = ALL_EVENTS,
     scoring: str = "All",
     exclude_psych: bool = False,
+    shadow_boards: Optional[pl.DataFrame] = None,
+    shadows: Sequence[str] = (),
 ) -> Tuple[pl.DataFrame, pl.DataFrame]:
     """(boards, sessions) of one event series and scoring, with Elo replayed
     over those events alone.
@@ -1029,12 +1049,26 @@ def rated_selection(
     exclude_psych, entrants with off-system calls are re-rated without those
     boards (exclude_psych_boards); the boards returned are all of them, so the
     skill columns still count every board.
+
+    shadows (Player_IDs of shadow_boards, brill_shadows.py) adds those replayed robots: scored against the real
+    field, rated against the real entrants' all-board ratings, as-if ranks. The real rows are the same with or
+    without them. With exclude_psych a shadow's own off-system boards leave its rating too.
     """
     selected = filter_frame(boards, event_type_choice, scoring)
     sessions = rate_sessions(session_table(selected))
+    picked = pl.DataFrame()
+    if shadows and shadow_boards is not None and not shadow_boards.is_empty():
+        picked = filter_frame(shadow_boards.filter(pl.col("Player_ID").is_in(list(shadows))), event_type_choice, scoring)
+    if not picked.is_empty():
+        rated = picked.filter(~pl.col("Is_OffSys")) if exclude_psych else picked
+        shadow_sessions = brill_shadows.shadow_sessions(rated, sessions)
     if exclude_psych:
         sessions = exclude_psych_boards(selected, sessions)
-    return selected, sessions
+    if picked.is_empty():
+        return selected, sessions
+    return (pl.concat([selected, picked], how="diagonal_relaxed"),
+            pl.concat([sessions, shadow_sessions], how="diagonal_relaxed").sort(
+                "Event_Time", "tournament_id", "Pct_Rank", "Player_ID"))
 
 
 def elo_scale(sessions: pl.DataFrame, min_games: int = SCALE_MIN_GAMES) -> Tuple[float, float]:
@@ -1089,20 +1123,25 @@ def add_field_residuals(boards: pl.DataFrame) -> pl.DataFrame:
     same board (only tables where it applies: those that declared, defended or
     led). Null where it does not apply or no other table qualifies.
 
+    Shadow robots (Player_ID "S:...") are not tables of the board: they are left out of the real rows' field, and
+    their own residuals, computed against all the real tables by brill_shadows.shadow_boards, are kept.
+
     Players who joined at different times play different boards; comparing
     with the field on each board removes how hard the boards were, so a player
     with harder deals is not ranked down for them.
     """
     board = ["tournament_id", "Board"]
+    shadow = brill_shadows.shadow_flag()
     out = boards
     for name, (value, applies) in _FIELD_RESIDUALS.items():
-        own = pl.when(applies).then(value).otherwise(None)
+        own = pl.when(applies & ~shadow).then(value).otherwise(None)
         total = own.sum().over(board)
         count = own.count().over(board)
         others_mean = (total - own) / (count - 1)
-        out = out.with_columns(
-            pl.when(own.is_not_null() & (count > 1)).then(own - others_mean).otherwise(None).alias(name)
-        )
+        real_resid = pl.when(own.is_not_null() & (count > 1)).then(own - others_mean).otherwise(None)
+        if name in out.columns:  # shadow rows carry theirs
+            real_resid = pl.when(shadow).then(pl.col(name)).otherwise(real_resid)
+        out = out.with_columns(real_resid.alias(name))
     return out
 
 
@@ -1117,7 +1156,9 @@ def leaderboard(
     scale is the (mean, standard deviation) of raw ratings that maps to 1500
     and 400 on the displayed Elo (see elo_scale). Players with fewer than
     min_games events are left out before anything is ranked, so every rank is
-    among the listed players; the Elo does not depend on who is listed.
+    among the listed players; the Elo does not depend on who is listed. Shadow
+    robots take no place: each rank is among the real players, and a shadow's
+    is the rank it would have had among them.
     """
     if sessions.is_empty():
         return pl.DataFrame(schema={column: pl.String for column in LEADERBOARD_COLUMNS})
@@ -1175,15 +1216,18 @@ def leaderboard(
         pl.col("Elo_Raw").map_elements(lambda r: int(round(zscore_to_chess(r, mean, sd))), return_dtype=pl.Int32).alias("Elo"),
     ).with_columns(
         pl.col("Elo").map_elements(get_elo_title, return_dtype=pl.String).alias("Title"),
-        pl.col("Elo_Raw").round(1),
-        _rank("Elo_Raw", "Elo_Rank"),
-        _rank("Declarer_vs_Field", "Declarer_Rank"),
-        _rank("Defense_vs_Field", "Defender_Rank"),
-        _rank("Lead_Cost_vs_Field", "Leader_Rank", descending=False),
-        _rank("Bid_IMP_Avg", "Bidding_Rank"),
-        _rank("Par_Rate_vs_Field", "Par_Rank"),
-        _rank("OffSys_Per_100", "OffSys_Rank"),  # most off-system calls first (user, 2026-12-15)
     )
+    for column, alias, descending in (
+        ("Elo_Raw", "Elo_Rank", True),
+        ("Declarer_vs_Field", "Declarer_Rank", True),
+        ("Defense_vs_Field", "Defender_Rank", True),
+        ("Lead_Cost_vs_Field", "Leader_Rank", False),
+        ("Bid_IMP_Avg", "Bidding_Rank", True),
+        ("Par_Rate_vs_Field", "Par_Rank", True),
+        ("OffSys_Per_100", "OffSys_Rank", True),  # most off-system calls first (user, 2026-12-15)
+    ):
+        table = brill_shadows.rank_among_real(table, column, alias, descending)
+    table = table.with_columns(pl.col("Elo_Raw").round(1))
     table = acbl_equivalent(table, sessions)
     return table.select(LEADERBOARD_COLUMNS).sort("Elo_Rank", "Player_Name")
 
@@ -1202,7 +1246,7 @@ def filter_players(table: pl.DataFrame, player_type: str = "All", name: str = ""
     if player_type == "Humans":
         table = table.filter(pl.col("Type") == HUMAN)
     elif player_type == "Robots":
-        table = table.filter(pl.col("Type") == ROBOT)
+        table = table.filter(pl.col("Type").is_in([ROBOT, brill_shadows.SHADOW_TYPE]))
     needle = (name or "").strip().casefold()
     if needle:
         table = table.filter(pl.col("Player_Name").str.to_lowercase().str.contains(needle.lower(), literal=True))
@@ -1220,17 +1264,18 @@ def player_sessions(sessions: pl.DataFrame, player_id: str) -> pl.DataFrame:
             "Site_Rank", "Pct_Rank", "Field_Size",
             pl.col("Field_Elo").round(1),
             pl.col("Elo_Before").round(1), pl.col("Elo_After").round(1), pl.col("Elo_Delta").round(1),
-            pl.format(
+            pl.when(~brill_shadows.shadow_flag()).then(pl.format(
                 "{}/?tournament={}&entrant={}", pl.lit(POSTMORTEM_URL), pl.col("tournament_id"),
                 pl.col("Player_Name").map_elements(urllib.parse.quote, return_dtype=pl.String),
-            ).alias("Postmortem_URL"),
+            )).alias("Postmortem_URL"),
             pl.col("tournament_id").alias("_tournament_id"),
         )
     )
 
 
 def event_standings(sessions: pl.DataFrame, tournament_id: str) -> pl.DataFrame:
-    """Every entrant of one event, best percentage first."""
+    """Every entrant of one event, best percentage first. Shadow robots, when selected, show with the ranks they
+    would have had (Type "Robot (replay)")."""
     return (
         sessions.filter(pl.col("tournament_id") == tournament_id)
         .sort("Pct_Rank", "Player_Name")

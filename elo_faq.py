@@ -166,6 +166,19 @@ _BRILL: List[Section] = [
         ("morty", "What is MortyAI?",
          "Our own bidding and play engine, entered as a robot since 2026-11-19. Its rating here counts "
          "only the tables it really played."),
+        ("replay-robots", "What are the replay robots?",
+         "Robots that did not enter the events, shown as if they had. Tick them under **Replay robots** "
+         "(none is ticked by default). Each one is the current version of a robot only: its model bids South "
+         "on the real boards of every past event, Brill's robots bid the other seats and play the contract "
+         "(when a real table had the same auction or contract, its result is used), and the result is scored "
+         "against the real tables exactly as an entrant's is. Its Elo is replayed against the real entrants' "
+         "ratings, which it never changes: every entrant's score, rank and Elo is the same with or without "
+         "it. Its ranks (the rows are tinted) are the places it would have had among the actual entrants. "
+         "Declare only and Defend only events are left out for it, since the entrant does not bid there, and "
+         "it has no opening-lead figures (the replay records the contract and the result, not the cards). "
+         "**Morty AI (replay)** is MortyAI's current model, **Morty AI Novel (replay)** the Novel GIB "
+         "edition. On the boards MortyAI really played, the replay scored +0.15 IMPs a board more than the "
+         "live tables, a gap inside its 95% range of ±0.24."),
         ("official", "Is this official?",
          "No. It is an unofficial ratings playground built from Brill's published results."),
     ]),

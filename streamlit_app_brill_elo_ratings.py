@@ -37,6 +37,7 @@ from streamlitlib.streamlitlib import (
     widen_scrollbars,
 )
 
+import brill_shadows
 import elo_brill
 from elo_faq import FAQ_LINK, faq_requested, render_faq_page, render_rank_note
 from elo_common import (
@@ -98,7 +99,19 @@ BRILL_URL_PARAMS = {
     "date_range": {"session_key": "brill_date_range", "parser": str, "valid_values": elo_brill.DATE_RANGE_OPTIONS, "default": "All time"},
     "min_games": {"session_key": "brill_min_games", "parser": coerce_int(1, 100), "default": DEFAULT_MIN_GAMES},
     "exclude_psych": {"session_key": "brill_exclude_psych", "parser": coerce_bool, "default": True},
+    # Replay robots shown beside the entrants: comma-separated short names (MortyAI,MortyAINovel); none by default.
+    "replays": {"session_key": "brill_replays", "parser": str, "default": ""},
 }
+
+# Replay (shadow) robot rows: tinted and italic in every grid.
+_REPLAY_ROW_STYLE = JsCode("""
+function(params) {
+    if (params.data && params.data.Type === '""" + brill_shadows.SHADOW_TYPE + """') {
+        return {'background-color': '#e8f1fb', 'font-style': 'italic'};
+    }
+    return null;
+}
+""")
 
 _URL_CELL_RENDERER = JsCode("""
 class UrlCellRenderer {
@@ -132,18 +145,22 @@ _refresh_failure: Dict[str, Any] = {}
 # Dataset
 # -------------------------------
 @st.cache_resource(show_spinner=False, max_entries=1)
-def _load_dataset(built_at: str) -> Dict[str, Any]:
+def _load_dataset(version: str) -> Dict[str, Any]:
     """The dataset on disk, with the fixed Elo scale of its all-event ratings.
-    built_at is the cache key: a rebuild loads anew."""
+    version (elo_brill.dataset_version: built_at and the shadow robots file) is the cache key: a rebuild or a new
+    replay export loads anew."""
     dataset = elo_brill.load_dataset()
     return {**dataset, "scale": elo_brill.elo_scale(dataset["sessions"])}
 
 
 @st.cache_resource(show_spinner=False, max_entries=48)
-def _rated_selection(built_at: str, event_choice: str, scoring: str, exclude_psych: bool) -> tuple[pl.DataFrame, pl.DataFrame]:
+def _rated_selection(version: str, event_choice: str, scoring: str, exclude_psych: bool,
+                     shadows: tuple[str, ...] = ()) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Boards and sessions of one event series and scoring, Elo replayed over them alone (psych boards left out
-    of the ratings when exclude_psych)."""
-    return elo_brill.rated_selection(_load_dataset(built_at)["boards"], event_choice, scoring, exclude_psych)
+    of the ratings when exclude_psych), with the chosen replay robots beside the entrants."""
+    dataset = _load_dataset(version)
+    return elo_brill.rated_selection(dataset["boards"], event_choice, scoring, exclude_psych,
+                                     shadow_boards=dataset["shadow_boards"], shadows=shadows)
 
 
 def _refresh_dataset() -> Optional[str]:
@@ -217,6 +234,7 @@ def _leaderboard_grid(df: pl.DataFrame, key: str, rank_column: str) -> Any:
     gb.configure_column("Type", width=90)
     grid_options = gb.build()
     grid_options["onRowClicked"] = _ranking_row_click_jscode()
+    grid_options["getRowStyle"] = _REPLAY_ROW_STYLE
     grid_options["rowHeight"] = LEADERBOARD_ROW_HEIGHT
     grid_options["headerHeight"] = 50
     grid_options["domLayout"] = "normal"
@@ -248,6 +266,8 @@ def _detail_grid(df: pl.DataFrame, key: str, selectable: bool = False, hidden: t
     grid_options = gb.build()
     if selectable:
         grid_options["onRowClicked"] = _ranking_row_click_jscode()
+    if "Type" in display_df.columns:
+        grid_options["getRowStyle"] = _REPLAY_ROW_STYLE
     grid_options["rowHeight"] = 28
     grid_options["domLayout"] = "normal"
     visible = max(1, min(len(display_df), 25))
@@ -310,6 +330,13 @@ def _show_player_history(sessions: pl.DataFrame, boards: pl.DataFrame, row: Any,
         st.info("No events in the current selection.")
         return
     _show_offsys_boards(boards, row, player_id, key_suffix)
+    if brill_shadows.is_shadow(player_id):
+        st.caption(
+            "**Replay robot.** It did not enter these events: its current model's calls were replayed on the real "
+            "boards (Brill's robots in the other seats and playing the contract) and scored against the real tables. "
+            "Site_Rank and Pct_Rank are the places it would have had among the real entrants; Field_Elo is their "
+            "mean rating, which the replay never changes."
+        )
     st.caption(
         f"{history.height} events. Pct is the mean board matchpoint percentage against the other tables, "
         "Site_Rank is Brill's own final rank, Pct_Rank ranks the field by Pct. "
@@ -351,7 +378,31 @@ def _initialize_session_state() -> None:
         ).strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
-def _sidebar(event_types: List[str]) -> Dict[str, Any]:
+def _replay_robot_list(robots: List[tuple[str, str, str]]) -> tuple[str, ...]:
+    """The checkable list of replay robots; returns the Player_IDs ticked. brill_replays (URL "replays") holds the
+    short names, so a link keeps the choice."""
+    if not robots:
+        return ()
+    shorts = {pid: brill_shadows.SHADOW_ROBOTS.get(pid, {}).get("short", pid[2:]) for pid, _, _ in robots}
+    if "_brill_replays_seeded" not in st.session_state:
+        wanted = brill_shadows.parse_ids(st.session_state.get("brill_replays", ""), shorts)
+        for pid in shorts:
+            st.session_state[f"brill_replay_{shorts[pid]}"] = pid in wanted
+        st.session_state._brill_replays_seeded = True
+    picked = []
+    with st.container(border=True):
+        st.markdown("**Replay robots**", help=(
+            "Robots that did not enter the events, shown as if they had: their current model's calls replayed on "
+            "the real boards and scored against the real field. They never change an entrant's score, rank or "
+            f"Elo; their ranks are the places they would have had. [FAQ]({FAQ_LINK})"))
+        for pid, name, model in robots:
+            if st.checkbox(name, key=f"brill_replay_{shorts[pid]}", help=f"Model: {model}"):
+                picked.append(pid)
+    st.session_state.brill_replays = ",".join(shorts[p] for p in picked)
+    return tuple(picked)
+
+
+def _sidebar(event_types: List[str], robots: List[tuple[str, str, str]]) -> Dict[str, Any]:
     with st.sidebar:
         st.markdown(
             (
@@ -406,6 +457,7 @@ def _sidebar(event_types: List[str]) -> Dict[str, Any]:
                  "card the Brill robots play (the off-system calls: for example a 1NT opening with 13 HCP or a "
                  f"strong 2C on a weak hand). Only that entrant's own rating changes. [FAQ]({FAQ_LINK})",
         )
+        shadows = _replay_robot_list(robots)
         generate_pdf = st.button("Export Report to PDF File", width="stretch")
         st.caption("PDF uses the leaderboard's last column sort.")
         st.markdown('<p style="color: #ffc107; font-weight: 600;">Other Morty websites</p>', unsafe_allow_html=True)
@@ -423,6 +475,7 @@ def _sidebar(event_types: List[str]) -> Dict[str, Any]:
         "ranking": ranking, "player_type": player_type, "event_choice": event_choice, "scoring": scoring,
         "name_filter": name_filter, "date_range": date_range, "min_games": int(min_games),
         "exclude_psych": bool(exclude_psych),
+        "shadows": shadows,
         "generate_pdf": generate_pdf,
     }
 
@@ -445,7 +498,8 @@ def main() -> None:
 
     refresh_warning = _refresh_dataset()
     metadata = elo_brill.read_metadata()
-    dataset = _load_dataset(metadata["built_at"])
+    version = elo_brill.dataset_version(metadata)
+    dataset = _load_dataset(version)
     all_boards: pl.DataFrame = dataset["boards"]
     all_sessions: pl.DataFrame = dataset["sessions"]
 
@@ -453,7 +507,7 @@ def main() -> None:
         all_sessions.group_by("Event_Type").agg(pl.col("tournament_id").n_unique().alias("n"))
         .sort("n", "Event_Type", descending=[True, False])["Event_Type"].to_list()
     )
-    choices = _sidebar(event_types)
+    choices = _sidebar(event_types, dataset.get("shadow_robots", []))
     sync_state_to_url_params(st, BRILL_URL_PARAMS)
     ranking = choices["ranking"]
 
@@ -482,15 +536,15 @@ def main() -> None:
     date_from = elo_brill.date_range_start(choices["date_range"])
     # The series and scoring filters replay Elo over their own events; the date
     # range then keeps the events in the window, so Elo is as of its last event.
-    boards, sessions = _rated_selection(metadata["built_at"], choices["event_choice"], choices["scoring"],
-                                        choices["exclude_psych"])
+    boards, sessions = _rated_selection(version, choices["event_choice"], choices["scoring"],
+                                        choices["exclude_psych"], choices["shadows"])
     boards = elo_brill.filter_frame(boards, date_from=date_from)
     sessions = elo_brill.filter_frame(sessions, date_from=date_from)
     table = elo_brill.leaderboard(boards, sessions, dataset["scale"], min_games=choices["min_games"])
 
     m1, m2, m3, m4 = st.columns(4)
     _metric_card(m1, "Tournaments", str(sessions["tournament_id"].n_unique()))
-    _metric_card(m2, "Active Players", str(table.height))
+    _metric_card(m2, "Active Players", str(table.filter(~brill_shadows.shadow_flag()).height))
     _metric_card(m3, "Avg Games", f"{table['Games'].cast(pl.Float64).mean():.1f}" if table.height else "0")
     _metric_card(m4, "Highest Elo", str(table["Elo"].max()) if table.height else "0")
     st.markdown("<br>", unsafe_allow_html=True)
@@ -513,7 +567,17 @@ def main() -> None:
             "means the same whichever filters are set. The **Title** column uses standard bands (≥2400 IM, "
             "≥2500 GM, ≥2600 SGM). **Elo_Raw** is the rating before scaling."
         )
-    psych = boards.filter(pl.col("Is_OffSys"))
+    if choices["shadows"]:
+        names = ", ".join(n for pid, n, _ in dataset.get("shadow_robots", []) if pid in choices["shadows"])
+        st.caption(
+            f"**Replay robots shown (tinted rows): {names}.** They did not enter: the current model's calls were "
+            "replayed on the real boards (Brill's robots bid the other seats and play the contract) and scored "
+            "against the real tables, and their Elo is replayed against the real entrants' ratings, which stay "
+            "as they are. Every entrant's rank is among the actual entrants; a replay robot's rank is the place "
+            "it would have had. Declare only and Defend only events are left out for them (the entrant does not "
+            "bid there)."
+        )
+    psych = boards.filter(pl.col("Is_OffSys") & ~brill_shadows.shadow_flag())
     if choices["exclude_psych"] and psych.height:
         st.caption(
             f"**Psych bids excluded:** {psych.height} boards of {psych['Player_ID'].n_unique()} entrants (calls far "
@@ -543,7 +607,7 @@ def main() -> None:
             grid_key = "brill_lb_" + "_".join(_aggrid_key_part(str(part)) for part in (
                 ranking, choices["player_type"], choices["event_choice"], choices["scoring"],
                 choices["date_range"], choices["min_games"], choices["name_filter"], choices["exclude_psych"],
-                metadata["built_at"],
+                "-".join(choices["shadows"]), version,
             ))
             row = _selected_row(_leaderboard_grid(shown, grid_key, rank_column))
             if row is not None:
