@@ -115,3 +115,23 @@ def test_raw_from_replay_reads_contracts():
     raw = brill_shadows.raw_from_replay(replay, "S:MortyAI", "Morty AI (replay)", "k", "m")
     assert raw.select("Contract", "BidLvl", "BidSuit", "Dbl", "Declarer_Direction").rows() == [
         ("4SX", 4, "S", "X", "S"), ("Pass", None, None, "", None)]
+
+
+def test_sort_by_rank_interleaves_replay_rows() -> None:
+    # Real entrants ranked 1-3 by Elo; replay A beat everyone (as-if 1), replay B sits between ranks 2 and 3.
+    table = pl.DataFrame({
+        "Player_Name": ["kel", "ben", "lia", "A", "B"],
+        "Type": [elo_brill.HUMAN, elo_brill.ROBOT, elo_brill.ROBOT, brill_shadows.SHADOW_TYPE, brill_shadows.SHADOW_TYPE],
+        "Elo_Raw": [1229.0, 1223.0, 1220.0, 1232.0, 1221.0],
+        "Elo_Rank": [1, 2, 3, 1, 3],
+    })
+    ordered = elo_brill.sort_by_rank(table, "Elo_Rank")
+    assert ordered["Player_Name"].to_list() == ["A", "kel", "ben", "B", "lia"]
+    # two replay rows with the same as-if rank: the better value first
+    table = table.with_columns(pl.when(pl.col("Player_Name") == "B").then(1229.5).otherwise(pl.col("Elo_Raw")).alias("Elo_Raw"),
+                               pl.when(pl.col("Player_Name") == "B").then(1).otherwise(pl.col("Elo_Rank")).alias("Elo_Rank"))
+    assert elo_brill.sort_by_rank(table, "Elo_Rank")["Player_Name"].to_list()[:3] == ["A", "B", "kel"]
+    # lower is better (Leader_Rank on Lead_Cost_vs_Field): ties go to the smaller value
+    lead = pl.DataFrame({"Player_Name": ["x", "R1", "R2"], "Type": [elo_brill.HUMAN] + [brill_shadows.SHADOW_TYPE] * 2,
+                         "Lead_Cost_vs_Field": [0.1, 0.05, 0.02], "Leader_Rank": [1, 1, 1]})
+    assert elo_brill.sort_by_rank(lead, "Leader_Rank")["Player_Name"].to_list() == ["R2", "R1", "x"]

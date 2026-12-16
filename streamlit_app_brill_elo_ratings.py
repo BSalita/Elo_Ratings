@@ -119,6 +119,59 @@ function(params) {
 }
 """)
 
+def _rank_comparator(column: str) -> JsCode:
+    """Grid sort for a rank column: a replay robot's as-if rank r sits just above the real entrant ranked r
+    (elo_brill.rank_sort_key); ties by the ranked value. Missing ranks last."""
+    value, higher = elo_brill.RANK_VALUES.get(column, ("", True))
+    tie = "vb - va" if higher else "va - vb"
+    return JsCode("""
+function(valueA, valueB, nodeA, nodeB, isDescending) {
+    const replay = (n) => !!(n && n.data && n.data.Type === '""" + brill_shadows.SHADOW_TYPE + """');
+    const num = (v) => (v === null || v === undefined || v === '') ? NaN : Number(v);
+    let a = num(valueA), b = num(valueB);
+    if (Number.isNaN(a) && Number.isNaN(b)) return 0;
+    if (Number.isNaN(a)) return isDescending ? -1 : 1;
+    if (Number.isNaN(b)) return isDescending ? 1 : -1;
+    a -= replay(nodeA) ? 0.5 : 0;
+    b -= replay(nodeB) ? 0.5 : 0;
+    if (a !== b) return a - b;
+    const va = num(nodeA && nodeA.data ? nodeA.data['""" + value + """'] : null);
+    const vb = num(nodeB && nodeB.data ? nodeB.data['""" + value + """'] : null);
+    if (Number.isNaN(va) || Number.isNaN(vb)) return 0;
+    return """ + tie + """;
+}
+""")
+
+
+# A replay robot's rank is where it would have placed, shown in parentheses so it doesn't read as a real rank.
+_RANK_FORMATTER = JsCode("""
+function(params) {
+    if (params.value === null || params.value === undefined || params.value === '') return '';
+    const replay = params.data && params.data.Type === '""" + brill_shadows.SHADOW_TYPE + """';
+    return replay ? '(' + params.value + ')' : String(params.value);
+}
+""")
+
+
+def _pdf_frame(df: pl.DataFrame, sort_model: list) -> pl.DataFrame:
+    """The leaderboard as the grid shows it, for the PDF: same order (replay rows at their own places) and
+    replay ranks in parentheses."""
+    model = [m for m in (sort_model or []) if m.get("colId") in df.columns]
+    first = model[0] if model else None
+    if first and first["colId"] in elo_brill.RANK_VALUES and len(model) == 1:
+        df = elo_brill.sort_by_rank(df, first["colId"])
+        if str(first.get("sort", "asc")).lower() == "desc":
+            df = df.reverse()
+    else:
+        df = apply_aggrid_sort_model(df, model)
+    if "Type" not in df.columns:
+        return df
+    replay = pl.col("Type") == brill_shadows.SHADOW_TYPE
+    ranks = [c for c in df.columns if c in elo_brill.RANK_VALUES]
+    return df.with_columns(
+        pl.when(replay).then(pl.format("({})", pl.col(c))).otherwise(pl.col(c).cast(pl.String)).alias(c) for c in ranks)
+
+
 # Replay (shadow) robot rows: tinted and italic in every grid.
 _REPLAY_ROW_STYLE = JsCode("""
 function(params) {
@@ -227,6 +280,9 @@ def _configure_columns(gb: GridOptionsBuilder, display_df: pd.DataFrame, hidden:
             gb.configure_column(col, cellRenderer=_URL_CELL_RENDERER, width=150)
     if "Type" in display_df.columns:
         gb.configure_column("Type", tooltipValueGetter=_REPLAY_TYPE_TOOLTIP)
+        for col in display_df.columns:
+            if col in elo_brill.RANK_VALUES:
+                gb.configure_column(col, comparator=_rank_comparator(col), valueFormatter=_RANK_FORMATTER)
     for col in hidden:
         if col in display_df.columns:
             gb.configure_column(col, hide=True)
@@ -638,7 +694,7 @@ def main() -> None:
     if choices["generate_pdf"] and "display_df" in st.session_state and not st.session_state.display_df.is_empty():
         with st.spinner("Preparing PDF export..."):
             title = st.session_state.get("report_title", "Unofficial Brill Elo Ratings")
-            pdf_df = apply_aggrid_sort_model(
+            pdf_df = _pdf_frame(
                 st.session_state.display_df,
                 st.session_state.get(LEADERBOARD_SORT_MODEL_KEY)
                 or [{"colId": st.session_state.report_rank_column, "sort": "asc"}],

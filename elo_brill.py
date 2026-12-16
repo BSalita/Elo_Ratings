@@ -1257,19 +1257,54 @@ def leaderboard(
     ).with_columns(
         pl.col("Elo").map_elements(get_elo_title, return_dtype=pl.String).alias("Title"),
     )
-    for column, alias, descending in (
-        ("Elo_Raw", "Elo_Rank", True),
-        ("Declarer_vs_Field", "Declarer_Rank", True),
-        ("Defense_vs_Field", "Defender_Rank", True),
-        ("Lead_Cost_vs_Field", "Leader_Rank", False),
-        ("Bid_IMP_Avg", "Bidding_Rank", True),
-        ("Par_Rate_vs_Field", "Par_Rank", True),
-        ("OffSys_Per_100", "OffSys_Rank", True),  # most off-system calls first (user, 2026-12-15)
-    ):
+    for alias in LEADERBOARD_RANKS:
+        column, descending = RANK_VALUES[alias]
         table = brill_shadows.rank_among_real(table, column, alias, descending)
     table = table.with_columns(pl.col("Elo_Raw").round(1))
     table = acbl_equivalent(table, sessions)
-    return table.select(LEADERBOARD_COLUMNS).sort("Elo_Rank", "Player_Name")
+    return sort_by_rank(table.select(LEADERBOARD_COLUMNS), "Elo_Rank")
+
+
+# The value behind each rank column: (column, higher is better). Ranks are among the real entrants; a replay robot's
+# rank is the place it would have had ("as if").
+RANK_VALUES: Dict[str, Tuple[str, bool]] = {
+    "Elo_Rank": ("Elo_Raw", True),
+    "Declarer_Rank": ("Declarer_vs_Field", True),
+    "Defender_Rank": ("Defense_vs_Field", True),
+    "Leader_Rank": ("Lead_Cost_vs_Field", False),
+    "Bidding_Rank": ("Bid_IMP_Avg", True),
+    "Par_Rank": ("Par_Rate_vs_Field", True),
+    "OffSys_Rank": ("OffSys_Per_100", True),  # most off-system calls first (user, 2026-12-15)
+    "Pct_Rank": ("Pct", True),
+    "IMP_Rank": ("IMP", True),
+    "Site_Rank": ("Pct", True),
+}
+LEADERBOARD_RANKS = ("Elo_Rank", "Declarer_Rank", "Defender_Rank", "Leader_Rank", "Bidding_Rank", "Par_Rank",
+                     "OffSys_Rank")
+
+
+def rank_sort_key(column: str) -> pl.Expr:
+    """Where a row sits when sorted by a rank column: a replay robot's as-if rank r means it beat the real entrant
+    ranked r, so it goes just above that entrant (r - 0.5). Real rows keep their rank."""
+    shadow = pl.col("Type") == brill_shadows.SHADOW_TYPE
+    return pl.col(column).cast(pl.Float64) - pl.when(shadow).then(0.5).otherwise(0.0)
+
+
+def sort_by_rank(table: pl.DataFrame, column: str) -> pl.DataFrame:
+    """table in the order of one rank column with the replay robots interleaved at their own places (user,
+    2026-12-16: replay rows shown as #1 were not in Elo order); ties broken by the ranked value, then Elo, name."""
+    value, higher = RANK_VALUES.get(column, (None, True))
+    by: List[pl.Expr] = [rank_sort_key(column)]
+    descending = [False]
+    if value and value in table.columns:
+        by.append(pl.col(value))
+        descending.append(higher)
+    if column != "Elo_Rank" and "Elo_Rank" in table.columns:
+        by.append(rank_sort_key("Elo_Rank"))
+        descending.append(False)
+    by.append(pl.col("Player_Name"))
+    descending.append(False)
+    return table.sort(by, descending=descending, nulls_last=True)
 
 
 def order_for_ranking(table: pl.DataFrame, ranking: str) -> pl.DataFrame:
@@ -1278,7 +1313,7 @@ def order_for_ranking(table: pl.DataFrame, ranking: str) -> pl.DataFrame:
     identity = ["Player_Name", "Type"]
     front = [rank_column, *identity, *[c for c in lead_columns if c != rank_column]]
     rest = [c for c in table.columns if c not in front]
-    return table.select(*front, *rest).sort(rank_column, "Elo_Rank", nulls_last=True)
+    return sort_by_rank(table.select(*front, *rest), rank_column)
 
 
 def filter_players(table: pl.DataFrame, player_type: str = "All", name: str = "") -> pl.DataFrame:
@@ -1316,14 +1351,14 @@ def player_sessions(sessions: pl.DataFrame, player_id: str) -> pl.DataFrame:
 def event_standings(sessions: pl.DataFrame, tournament_id: str) -> pl.DataFrame:
     """Every entrant of one event, best percentage first. Shadow robots, when selected, show with the ranks they
     would have had (Type "Robot (replay)")."""
-    return (
+    return sort_by_rank(
         sessions.filter(pl.col("tournament_id") == tournament_id)
-        .sort("Pct_Rank", "Player_Name")
         .select(
             "Pct_Rank", "Site_Rank", "Player_Name", pl.col("Player_Type").alias("Type"), "Boards",
             pl.col("Pct").round(2), pl.col("IMP").round(2), "Score",
             pl.col("Elo_Before").round(1), pl.col("Elo_After").round(1), pl.col("Elo_Delta").round(1),
-        )
+        ),
+        "Pct_Rank",
     )
 
 
