@@ -65,6 +65,15 @@ _BRILL: List[Section] = [
          "matchpoint events land on one common scale. **Avg_IMP** is shown as well for IMP results."),
         ("elo-raw", "What is Elo_Raw?",
          "The rating before it is put on the common scale. Compare players with **Elo**."),
+        ("steady-ratings", "How much does one event move my rating, and why doesn't it move on days I don't play?",
+         "Each event moves your rating by a step times how far your result was from what was expected. The "
+         "step is large while your history is short and settles as it grows: 32 for a first event, 16 after "
+         "15 events, about 9 after 60, never under 4. A newcomer finds their level quickly, and an "
+         "established player's rating follows their form without lurching after one bad day. Tested on the "
+         "last 60 days of events, this predicts the next event better than a fixed step, and cuts the larger "
+         "day-to-day swings to less than half.\n\n"
+         "The scale that turns ratings into the displayed number (1500 and 400) is fixed, not recomputed each "
+         "day, so your number only changes when you play."),
         ("acbl-equivalent", "What is ACBL_Elo_Est, the estimated ACBL Elo?",
          "A rough translation of a Brill rating to the ACBL player Elo. One entrant, the robot **Morty AI**, "
          "was also measured against ACBL players: its bidding, played out as average club and tournament "
@@ -73,7 +82,7 @@ _BRILL: List[Section] = [
          "difference in Brill rating, converted with the two systems' own formulas: both expect the same "
          "result from the same rating gap, but an ACBL player's rating counts half in a partnership while a "
          "Brill entrant plays every board beside the same robot partner, so one Brill rating point is worth "
-         "two ACBL points (100 points of the displayed Brill Elo are about 13 ACBL points today). "
+         "two ACBL points (100 points of the displayed Brill Elo are about 11 ACBL points). "
          "ACBL_Elo_Lo / ACBL_Elo_Hi carry the anchor's range only; an entrant's own rating has its own "
          "uncertainty on top. For orientation, the ACBL median is about 1524, the top 1% start near 1621 "
          "and the top 0.1% near 1654.\n\n"

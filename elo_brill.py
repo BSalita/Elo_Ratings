@@ -20,7 +20,11 @@ of their board matchpoint percentages against the other tables (for IMP events
 as well), and the expectation comes from their rating against the mean rating
 of the rest of the field. A view of one event series or one scoring replays
 Elo over those events alone (rated_selection), and every view is shown on one
-fixed scale taken from the all-event ratings (elo_scale).
+fixed scale (DISPLAY_SCALE, frozen; elo_scale recomputes it for a review).
+
+The step falls as an entrant's history grows (k_for): 32 for a first event, about
+9 after 60. Chosen 2026-12-16 in src/brill-elo-study (better prediction of the
+next event than a fixed K 32, and less than half the larger day-to-day swings).
 
 Env:
   BRILL_ELO_CACHE_DIR   dataset directory (default data/brill next to this file)
@@ -30,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -47,7 +52,6 @@ import brill_deviations
 import brill_shadows
 from elo_common import (
     DEFAULT_ELO,
-    K_FACTOR,
     calculate_elo_from_percentage,
     get_elo_title,
     zscore_to_chess,
@@ -641,15 +645,34 @@ def session_table(boards: pl.DataFrame) -> pl.DataFrame:
     ).sort("Event_Time", "tournament_id", "Pct_Rank", "Player_ID")
 
 
-def rate_sessions(sessions: pl.DataFrame, k_factor: float = K_FACTOR) -> pl.DataFrame:
+# Rating step: K falls with the entrant's rated events so far (src/brill-elo-study/PLAN.md, "Kdecay"; the user
+# approved testing on 2026-12-16 and asked for this build). 32 for a first event, 16 after 15, 9 after 60, never under 4.
+K_START = 32.0
+K_FLOOR = 4.0
+K_DECAY_EVENTS = 5.0
+
+
+def k_for(events_before: int) -> float:
+    """K for an entrant's next event, given how many rated events they have had."""
+    return max(K_FLOOR, K_START / math.sqrt(1.0 + events_before / K_DECAY_EVENTS))
+
+
+def _k(k_factor: Optional[float]) -> Callable[[int], float]:
+    return k_for if k_factor is None else (lambda _n: k_factor)
+
+
+def rate_sessions(sessions: pl.DataFrame, k_factor: Optional[float] = None) -> pl.DataFrame:
     """Replay Elo over the events in time order.
 
     Each event moves a rating by K x (share of the boards played) x (score -
     expectation). The score is the entrant's mean board percentage; the
     expectation is the standard Elo curve of their rating against the mean
-    rating of the other entrants.
+    rating of the other entrants. K is k_for(the entrant's rated events so
+    far) unless k_factor fixes it.
     """
+    k = _k(k_factor)
     ratings: Dict[str, float] = {}
+    games: Dict[str, int] = {}
     before: List[Optional[float]] = []
     after: List[Optional[float]] = []
     field: List[Optional[float]] = []
@@ -666,7 +689,9 @@ def rate_sessions(sessions: pl.DataFrame, k_factor: float = K_FACTOR) -> pl.Data
                 field.append(None)
                 continue
             others = (total - rating) / (len(ids) - 1)
-            ratings[player] = calculate_elo_from_percentage(rating, pct, others, k_factor=k_factor * weight)
+            n = games.get(player, 0)
+            ratings[player] = calculate_elo_from_percentage(rating, pct, others, k_factor=k(n) * weight)
+            games[player] = n + 1
             after.append(ratings[player])
             field.append(others)
     return sessions.with_columns(
@@ -676,7 +701,7 @@ def rate_sessions(sessions: pl.DataFrame, k_factor: float = K_FACTOR) -> pl.Data
     ).with_columns((pl.col("Elo_After") - pl.col("Elo_Before")).alias("Elo_Delta"))
 
 
-def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor: float = K_FACTOR) -> pl.DataFrame:
+def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor: Optional[float] = None) -> pl.DataFrame:
     """sessions with each entrant who made an off-system call (Is_OffSys, the "psych bids") re-rated without
     those boards; everyone else's rows are returned unchanged.
 
@@ -702,7 +727,9 @@ def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor:
         .join(clean, on=["tournament_id", "Player_ID"], how="inner")
         .sort("Event_Time", "tournament_id")
     )
+    k = _k(k_factor)
     ratings: Dict[str, float] = {}
+    games: Dict[str, int] = {}
     before: List[float] = []
     after: List[float] = []
     for player, pct, played, in_event, field in redo.select(
@@ -710,8 +737,10 @@ def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor:
         rating = ratings.get(player, DEFAULT_ELO)
         before.append(rating)
         if pct is not None and field is not None:
-            rating = calculate_elo_from_percentage(rating, pct, field, k_factor=k_factor * played / in_event)
+            n = games.get(player, 0)
+            rating = calculate_elo_from_percentage(rating, pct, field, k_factor=k(n) * played / in_event)
             ratings[player] = rating
+            games[player] = n + 1
         after.append(rating)
     redo = redo.with_columns(
         pl.Series("Elo_Before", before, dtype=pl.Float64),
@@ -831,7 +860,8 @@ def load_dataset() -> Dict[str, Any]:
         shadows = brill_deviations.add_deviation_flags(shadows)
     return {
         "boards": boards,
-        "sessions": pl.read_parquet(SESSIONS_PATH),
+        # Rated here rather than read from SESSIONS_PATH, so the ratings always follow this code's K.
+        "sessions": rate_sessions(session_table(boards)),
         "metadata": read_metadata(),
         "shadow_boards": shadows,
         "shadow_robots": brill_shadows.available(raw),
@@ -1071,13 +1101,22 @@ def rated_selection(
                 "Event_Time", "tournament_id", "Pct_Rank", "Player_ID"))
 
 
+# The display scale, frozen so a player who doesn't play doesn't move (src/brill-elo-study): elo_scale of the
+# all-event replay with k_for, on the prod data of 2026-12-16 (events to 2026-12-15, 455 events). Recomputed it
+# moved every displayed Elo each day (SD 25.9 -> 24.2 on 2026-12-16). Review it by hand if the spread drifts:
+# python -c "import elo_brill as e; print(e.elo_scale(e.load_dataset()['sessions']))"
+DISPLAY_SCALE: Tuple[float, float] = (1200.78, 21.67)
+DISPLAY_SCALE_FROZEN_ON = "2026-12-16"
+
+
 def elo_scale(sessions: pl.DataFrame, min_games: int = SCALE_MIN_GAMES) -> Tuple[float, float]:
     """(mean, standard deviation) of the latest ratings of the players with at
     least min_games events in sessions.
 
-    Taken once from the all-event replay, this is the fixed reference every
-    view is scaled against, so a displayed Elo means the same whichever
-    filters and Minimum Games are chosen.
+    The page and the API show every view on DISPLAY_SCALE, this figure frozen
+    on DISPLAY_SCALE_FROZEN_ON, so a displayed Elo means the same whichever
+    filters and Minimum Games are chosen and does not move for a player who
+    doesn't play. Use this to review the frozen figure.
     """
     latest = (
         sessions.sort("Event_Time", "tournament_id").group_by("Player_ID")

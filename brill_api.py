@@ -4,7 +4,7 @@ The Brill Elo Streamlit app (streamlit_app_brill_elo_ratings.py) builds and refr
 (elo_brill.update_dataset); these routes only read what it wrote in BRILL_ELO_CACHE_DIR, and load it
 again when its built_at changes. Every view is computed by elo_brill as the page computes it: an event
 series and a scoring replay Elo over those events alone (rated_selection), the date window then keeps
-the events in it, and Elo is shown on the fixed all-event scale (elo_scale).
+the events in it, and Elo is shown on the frozen display scale (elo_brill.DISPLAY_SCALE).
 
 Routes (prefix /brill):
   GET  /dataset-info     when the data was built, how many events and boards, the event series
@@ -72,7 +72,7 @@ def _built_at() -> str:
 
 def _load() -> Dict[str, Any]:
     dataset = elo_brill.load_dataset()
-    return {**dataset, "scale": elo_brill.elo_scale(dataset["sessions"])}
+    return {**dataset, "scale": elo_brill.DISPLAY_SCALE}
 
 
 def dataset() -> Dict[str, Any]:
@@ -291,7 +291,9 @@ def dataset_info() -> Dict[str, Any]:
              "player_id": pid, "model": model} for pid, name, model in data.get("shadow_robots", [])],
         "date_ranges": list(elo_brill.DATE_RANGE_OPTIONS),
         "elo_scale": {"mean_raw": round(data["scale"][0], 2), "sd_raw": round(data["scale"][1], 2),
-                      "shown_as": "1500 + 400 z", "set_by_players_with_events": elo_brill.SCALE_MIN_GAMES},
+                      "shown_as": "1500 + 400 z", "set_by_players_with_events": elo_brill.SCALE_MIN_GAMES,
+                      "frozen_on": elo_brill.DISPLAY_SCALE_FROZEN_ON,
+                      "k": "32 / sqrt(1 + events so far / 5), at least 4"},
         "site": "https://brill.aalborgdata.dk",
         "page": "https://brill-elo.7nt.info",
     }

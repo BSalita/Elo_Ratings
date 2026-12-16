@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import polars as pl
 
-from elo_common import DEFAULT_ELO, K_FACTOR, calculate_elo_from_percentage
+from elo_common import DEFAULT_ELO, calculate_elo_from_percentage
 
 SHADOW_FILE = "shadow_robots.parquet"
 SHADOW_TYPE = "Robot (replay)"
@@ -225,15 +225,19 @@ def _as_if_rank(value: Optional[float], others: Sequence[Optional[float]]) -> Op
     return 1 + sum(1 for o in others if o is not None and o > value)
 
 
-def shadow_sessions(boards: pl.DataFrame, real_sessions: pl.DataFrame, k_factor: float = K_FACTOR) -> pl.DataFrame:
+def shadow_sessions(boards: pl.DataFrame, real_sessions: pl.DataFrame, k_factor: Optional[float] = None) -> pl.DataFrame:
     """One row per shadow per event, columns as session_table + rate_sessions give real entrants.
 
     Field_Size is the real field; Pct_Rank / IMP_Rank / Site_Rank are the ranks the shadow would have had among the
     real entrants' figures (Site_Rank by the event's own measure: Pct at MP, IMP at IMP), the entrants themselves
     keeping theirs. Elo is replayed in time order against Field_Elo, the mean pre-event rating of the real entrants
-    (real_sessions, rated without the shadows), so no shadow moves anyone.
+    (real_sessions, rated without the shadows), so no shadow moves anyone. K is the entrants' (elo_brill.k_for of the
+    shadow's own rated events so far) unless k_factor fixes it.
     """
-    from elo_brill import session_table  # late: elo_brill imports this module
+    from elo_brill import _k, session_table  # late: elo_brill imports this module
+
+    k = _k(k_factor)
+    games: Dict[str, int] = {}
 
     if boards.is_empty():
         return real_sessions.clear()
@@ -255,9 +259,11 @@ def shadow_sessions(boards: pl.DataFrame, real_sessions: pl.DataFrame, k_factor:
         rating = ratings.get(r["Player_ID"], DEFAULT_ELO)
         before.append(rating)
         if r["Pct"] is not None and r["Field_Elo"] is not None and r["Field_Size"] >= 1:
+            n = games.get(r["Player_ID"], 0)
             rating = calculate_elo_from_percentage(
-                rating, r["Pct"], r["Field_Elo"], k_factor=k_factor * r["Boards"] / r["Boards_In_Event"])
+                rating, r["Pct"], r["Field_Elo"], k_factor=k(n) * r["Boards"] / r["Boards_In_Event"])
             ratings[r["Player_ID"]] = rating
+            games[r["Player_ID"]] = n + 1
         after.append(rating)
     sessions = sessions.drop("_pcts", "_imps").with_columns(
         pl.Series("Pct_Rank", pct_rank, dtype=pl.Int32),

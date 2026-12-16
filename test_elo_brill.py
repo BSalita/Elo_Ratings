@@ -268,7 +268,7 @@ class LeaderboardTests(unittest.TestCase):
         self.assertEqual(ann1["Field_Elo"], ann0["Field_Elo"])
         self.assertLess(ann1["Elo_After"], ann0["Elo_After"])
         self.assertAlmostEqual(ann1["Elo_After"], elo_brill.calculate_elo_from_percentage(
-            ann0["Elo_Before"], 87.5, ann0["Field_Elo"], k_factor=elo_brill.K_FACTOR * 2 / 3))
+            ann0["Elo_Before"], 87.5, ann0["Field_Elo"], k_factor=elo_brill.k_for(0) * 2 / 3))
         # nothing flagged: unchanged
         none = self.boards.with_columns(pl.lit(False).alias("Is_OffSys"))
         self.assertTrue(elo_brill.rated_selection(none)[1].equals(elo_brill.rated_selection(none, exclude_psych=True)[1]))
@@ -358,12 +358,18 @@ class SelectionAndScaleTests(unittest.TestCase):
         table = elo_brill.leaderboard(boards, sessions, self.scale, min_games=1)
         return dict(zip(table["Player_Name"], table["Elo_Raw"]))
 
+    def test_k_falls_with_events_played(self) -> None:
+        self.assertEqual(elo_brill.k_for(0), 32.0)
+        self.assertAlmostEqual(elo_brill.k_for(15), 16.0)
+        self.assertEqual(elo_brill.k_for(10_000), elo_brill.K_FLOOR)
+        self.assertTrue(all(elo_brill.k_for(n) >= elo_brill.k_for(n + 1) for n in range(200)))
+
     def test_one_scoring_is_replayed_over_its_own_events(self) -> None:
         mp, imp, everything = self._elo_raw("MP"), self._elo_raw("IMP"), self._elo_raw("All")
         self.assertAlmostEqual(mp["ann"], DEFAULT_ELO + 16)
         self.assertAlmostEqual(imp["ann"], DEFAULT_ELO - 16)
-        # The IMP event starts from 1200 in its own replay, not from ann's MP gain.
-        self.assertGreater(imp["ann"], everything["ann"] - 16 - 1e-9)
+        # The IMP event starts from 1200 in its own replay, not from ann's MP gain (in the all-event replay it is
+        # her second event, from 1216, with the smaller step k_for(1)).
         self.assertTrue(imp["ann"] < everything["ann"] < mp["ann"])
 
     def test_selection_keeps_only_its_events(self) -> None:

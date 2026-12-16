@@ -150,7 +150,7 @@ def _load_dataset(version: str) -> Dict[str, Any]:
     version (elo_brill.dataset_version: built_at and the shadow robots file) is the cache key: a rebuild or a new
     replay export loads anew."""
     dataset = elo_brill.load_dataset()
-    return {**dataset, "scale": elo_brill.elo_scale(dataset["sessions"])}
+    return {**dataset, "scale": elo_brill.DISPLAY_SCALE}
 
 
 @st.cache_resource(show_spinner=False, max_entries=48)
@@ -561,10 +561,12 @@ def main() -> None:
         st.caption(
             "Elo is replayed in time order over the selected events alone, from each entrant's mean board "
             "matchpoint percentage against the other tables (IMP events included). Choosing one event series "
-            "or one scoring gives a rating of its own that never sees the other events. Every view uses one "
-            "fixed chess-style scale: **1500** and **400** are the mean and standard deviation of the "
-            f"all-event ratings of the players with {elo_brill.SCALE_MIN_GAMES} or more events, so a number "
-            "means the same whichever filters are set. The **Title** column uses standard bands (≥2400 IM, "
+            "or one scoring gives a rating of its own that never sees the other events. A newcomer's rating "
+            "moves fast and settles as their history grows (the step per event falls from 32 to about 9 after "
+            "60 events). Every view uses one fixed chess-style scale: **1500** and **400** are the mean and "
+            f"standard deviation of the all-event ratings of the players with {elo_brill.SCALE_MIN_GAMES} or more "
+            f"events as of {elo_brill.DISPLAY_SCALE_FROZEN_ON}, so a number means the same whichever filters are "
+            "set, and it doesn't move on days you don't play. The **Title** column uses standard bands (≥2400 IM, "
             "≥2500 GM, ≥2600 SGM). **Elo_Raw** is the rating before scaling."
         )
     if choices["shadows"]:
