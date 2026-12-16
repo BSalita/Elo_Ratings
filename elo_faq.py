@@ -229,6 +229,22 @@ _ACBL: List[Section] = [
          "**Strata** chooses which games count, by the event's masterpoint limit (Open is the "
          "unlimited top flight). **Masterpoints Range** lists only players whose own holdings are in "
          "that range."),
+        ("replay-robots", "What is Morty AI (replay)?",
+         "A robot that did not play these games, shown as if it had. Tick it under **Replay robots** (it is "
+         "off by default); it appears on the **Players** list as a tinted row. Morty AI, our robot, bid one "
+         "partnership's hands on every board of a sample of about 2,000 real sessions per event type, with "
+         "robots bidding the opponents' hands, since ACBL records no auctions. Each contract is scored with a "
+         "model of average ACBL card play against every real table of the board, so the figure measures "
+         "Morty's bidding with ordinary play, and there are no opening leads. Its rating is the one at which "
+         "its expected results against those fields' ratings match its real ones, as one player with a "
+         "partner of the field's average strength. Club and tournament are rated separately and never mixed. "
+         "It never changes anyone else's rating or rank. Its rank, in parentheses, is the place it would hold "
+         "in the list; when it falls below the list, the line above the table gives its approximate place "
+         "among all rated players. The displayed Elo is scaled over the players the filters keep, so its "
+         "number moves with the filters like everyone's."),
+        ("psych-and-wrong-bids", "Why are there no psych-bid or off-system figures here, as on Brill?",
+         "ACBL results record the final contract but not the auction, so there is no way to see which calls "
+         "were made. The Brill app has those figures because Brill publishes every auction."),
     ]),
     ("Data", [
         ("source", "Where does the data come from?",
