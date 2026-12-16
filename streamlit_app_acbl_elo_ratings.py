@@ -95,6 +95,7 @@ from elo_filter_common import (
 )
 from elo_session_common import summarize_acbl_sessions
 from streamlit_scroll import scroll_to_here
+import acbl_shadows
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +132,7 @@ def _fetch_remote_report_table(
     platinum_events: bool = False,
     min_skill_z: float | None = None,
     foresight: bool = False,
+    replays: str = "",
 ) -> tuple[pl.DataFrame, dict]:
     """Fetch pre-aggregated report rows from the ACBL API service.
 
@@ -167,6 +169,8 @@ def _fetch_remote_report_table(
     if foresight:
         # Developer Settings: foresight z-score columns (elo/foresight.py).
         params["foresight"] = True
+    if replays:
+        params["replays"] = replays
 
     timeout_connect = int(os.getenv("ACBL_API_CONNECT_TIMEOUT_SECONDS", "15"))
     timeout_read = int(os.getenv("ACBL_API_TIMEOUT_SECONDS", "600"))
@@ -186,7 +190,7 @@ def _fetch_remote_report_table(
             response.raise_for_status()
             payload = response.json()
             rows = payload.get("rows", [])
-            return pl.DataFrame(rows), payload
+            return pl.DataFrame(rows, infer_schema_length=None), payload
         except requests.exceptions.HTTPError as exc:
             last_exc = exc
             status = exc.response.status_code if exc.response is not None else "unknown"
@@ -831,6 +835,7 @@ def _acbl_report_fetch_signature(
     platinum_events: bool = False,
     min_skill_z: float | None = None,
     foresight: bool = False,
+    replays: str = "",
 ) -> str:
     return json.dumps(
         {
@@ -848,6 +853,7 @@ def _acbl_report_fetch_signature(
             "platinum_events": bool(platinum_events),
             "min_skill_z": None if min_skill_z is None else float(min_skill_z),
             "foresight": bool(foresight),
+            "replays": replays,
         },
         sort_keys=True,
     )
@@ -869,6 +875,7 @@ def _acbl_report_cache_key(
     platinum_events: bool = False,
     min_skill_z: float | None = None,
     foresight: bool = False,
+    replays: str = "",
 ) -> str:
     plat = "plat1" if platinum_events else "plat0"
     skill = "off" if min_skill_z is None or float(min_skill_z) <= SKILL_GATE_DISABLED else f"{float(min_skill_z):.2f}"
@@ -876,7 +883,7 @@ def _acbl_report_cache_key(
         f"cached_table_{club_or_tournament}_{rating_type}_{top_n}_{min_sessions}_"
         f"{rating_method}_{moving_avg_days}_{elo_rating_type}_{date_range}_"
         f"{online_filter}_{strata}_{masterpoints_filter}_prior{prior_sessions}_{plat}_z{skill}"
-        f"{'_foresight' if foresight else ''}"
+        f"{'_foresight' if foresight else ''}{'_replays_' + replays if replays else ''}"
     )
 
 
@@ -892,6 +899,7 @@ def _acbl_leaderboard_aggrid_key(
     player_number_filter: str,
     strata: str = STRATA_DEFAULT,
     platinum_events: bool = False,
+    replays: str = "",
 ) -> str:
     """Stable AgGrid key — omit club_or_tournament and API date_range so Club/Tournament toggles update in place."""
     import re as _re
@@ -904,6 +912,7 @@ def _acbl_leaderboard_aggrid_key(
     return (
         f"acbl_table_{rating_type}_top{top_n}_min{min_sessions}_{rating_method}_"
         f"{elo_part}_{online_filter}_{strata_part}_mp{mp_part}_name_{nf}_number_{pnf}_{plat}"
+        f"{'_replays_' + _re.sub(r'[^A-Za-z0-9_]', '_', replays) if replays else ''}"
     )
 
 
@@ -1059,8 +1068,119 @@ ACBL_URL_PARAMS = {
         "parser": coerce_float(-90.0, 5.0),
         "default": 0.7,
     },
+    # Replay robots placed on the Players leaderboard: comma-separated short names (MortyAI); none by default.
+    "replays": {
+        "session_key": "acbl_replays",
+        "parser": str,
+        "default": "",
+    },
 }
 
+# What a replay robot is, for the sidebar list and the tinted rows.
+REPLAY_TOOLTIP = (
+    "Robots that didn't play these sessions. Morty AI, our robot, bid one partnership's hands on every board of a "
+    "sample of real ACBL sessions (robots bid the other hands, since ACBL records no auctions), its contracts were "
+    "scored with average ACBL card play against every real table, and it is rated against the real players' "
+    "ratings, which never change. Club and tournament are rated separately. Its rank, in parentheses, shows where "
+    "it would have placed."
+)
+
+# Replay robot rows: tinted and italic.
+_REPLAY_ROW_STYLE_JS = """
+function(params) {
+    if (params.data && typeof params.data.Player_ID === 'string' && params.data.Player_ID.startsWith('S:')) {
+        return {'background-color': '#e8f1fb', 'font-style': 'italic'};
+    }
+    return null;
+}
+"""
+
+# A replay robot's rank is its as-if place, in parentheses so it doesn't read as a real rank.
+_REPLAY_RANK_FORMATTER_JS = """
+function(params) {
+    if (params.value === null || params.value === undefined || params.value === '') return '';
+    const replay = params.data && typeof params.data.Player_ID === 'string' && params.data.Player_ID.startsWith('S:');
+    return replay ? '(' + params.value + ')' : String(params.value);
+}
+"""
+
+# Rank sort: a replay robot's as-if rank r sits just above the real player ranked r. Missing ranks last.
+_REPLAY_RANK_COMPARATOR_JS = """
+function(valueA, valueB, nodeA, nodeB, isDescending) {
+    const replay = (n) => !!(n && n.data && typeof n.data.Player_ID === 'string' && n.data.Player_ID.startsWith('S:'));
+    const num = (v) => (v === null || v === undefined || v === '') ? NaN : Number(v);
+    let a = num(valueA), b = num(valueB);
+    if (Number.isNaN(a) && Number.isNaN(b)) return 0;
+    if (Number.isNaN(a)) return isDescending ? -1 : 1;
+    if (Number.isNaN(b)) return isDescending ? 1 : -1;
+    a -= replay(nodeA) ? 0.5 : 0;
+    b -= replay(nodeB) ? 0.5 : 0;
+    return a - b;
+}
+"""
+
+
+
+def _replay_robot_list() -> None:
+    """The checkable list of replay robots (none ticked by default); acbl_replays (URL "replays") holds the ticked
+    short names."""
+    shorts = {pid: meta["short"] for pid, meta in acbl_shadows.SHADOW_ROBOTS.items()}
+    if "_acbl_replays_seeded" not in st.session_state:
+        wanted = acbl_shadows.parse_ids(st.session_state.get("acbl_replays", ""))
+        for pid, short in shorts.items():
+            st.session_state[f"acbl_replay_{short}"] = pid in wanted
+        st.session_state._acbl_replays_seeded = True
+    st.markdown("**Replay robots**", help=REPLAY_TOOLTIP)
+    picked = []
+    for pid, meta in acbl_shadows.SHADOW_ROBOTS.items():
+        if st.checkbox(meta["name"], key=f"acbl_replay_{meta['short']}",
+                       help=f"{REPLAY_TOOLTIP}\n\nShown on the Players leaderboard, per event type."):
+            picked.append(meta["short"])
+    st.session_state.acbl_replays = ",".join(picked)
+
+
+def _replay_robot_line(info: dict, top_n: int) -> str:
+    place = (
+        f"below the top {top_n} (about the top {info['pool_top_pct']:g}% of {info['pool_players']:,} rated players)"
+        if info["below_list"] else f"as if ranked {info['as_if_rank']}"
+    )
+    return (
+        f"**{info['name']}**: Elo **{info['score']}** ({info['score_lo']} to {info['score_hi']}, 95%), "
+        f"{info['title']}, {place}. Rated on {info['sessions']:,} {info['venue']} sessions "
+        f"({info['boards']:,} boards, {info['first']} to {info['last']}), a sample; it scored {info['robot_pct']:.1f}% "
+        f"against fields averaging {info['field_elo']:.0f} on the raw scale, where its own rating is "
+        f"{info['rating']:.0f} ({info['lo']:.0f} to {info['hi']:.0f})."
+    )
+
+
+def _replay_robot_caption(payload: dict, top_n: int) -> None:
+    info = payload.get("replay_robots") if isinstance(payload, dict) else None
+    if not isinstance(info, dict) or not info.get("requested"):
+        return
+    if info.get("note"):
+        st.caption(f"🤖 {info['note']}")
+        return
+    for robot in info.get("robots") or []:
+        st.info("🤖 Replay robot (tinted row). " + _replay_robot_line(robot, top_n))
+    with st.expander("What a replay robot is"):
+        st.markdown(REPLAY_TOOLTIP)
+        for c in info.get("caveats") or []:
+            st.markdown(f"- {c}")
+        if info.get("built_at"):
+            st.caption(f"Replay data built {info['built_at']}.")
+
+
+def _render_replay_robot_detail(player_id: str, payload: dict) -> None:
+    """A replay robot has no session history: show what it is and what its rating covers."""
+    robots = {r["player_id"]: r for r in ((payload or {}).get("replay_robots") or {}).get("robots") or []}
+    r = robots.get(player_id)
+    name = acbl_shadows.SHADOW_ROBOTS.get(player_id, {}).get("name", player_id)
+    st.markdown(f"#### {name}")
+    st.markdown(REPLAY_TOOLTIP)
+    if r:
+        st.markdown(_replay_robot_line(r, int(st.session_state.get("acbl_top_n", 100) or 100)))
+    for c in ((payload or {}).get("replay_robots") or {}).get("caveats") or []:
+        st.markdown(f"- {c}")
 
 
 def _acbl_report_panel() -> None:
@@ -1080,6 +1200,7 @@ def _acbl_report_panel() -> None:
     platinum_events = bool(ctx.get("platinum_events", False))
     min_skill_z = float(ctx.get("min_skill_z", default_min_skill_z(club_or_tournament)))
     foresight = bool(st.session_state.get("acbl_show_foresight", False))
+    replays = str(ctx.get("replays", "") or "")
 
     prior_sessions = int(st.session_state.get("acbl_prior_sessions", ACBL_DEFAULT_PRIOR_SESSIONS))
     masterpoints_filter = st.session_state.get("masterpoints_filter", "All")
@@ -1098,6 +1219,7 @@ def _acbl_report_panel() -> None:
         platinum_events=platinum_events,
         min_skill_z=min_skill_z,
         foresight=foresight,
+        replays=replays,
     )
     cached_fetch = st.session_state.get("_acbl_report_fetch_cache")
     if (
@@ -1131,6 +1253,7 @@ def _acbl_report_panel() -> None:
                     platinum_events=platinum_events,
                     min_skill_z=min_skill_z,
                     foresight=foresight,
+                    replays=replays,
                 )
         except Exception as exc:
             st.error(str(exc))
@@ -1240,6 +1363,7 @@ def _acbl_report_panel() -> None:
     foresight_info = remote_payload.get("foresight", {}) if isinstance(remote_payload, dict) else {}
     if foresight and isinstance(foresight_info, dict):
         st.caption(foresight_caption(foresight_info.get("status") or {}))
+    _replay_robot_caption(remote_payload, int(top_n))
 
     # Store online filter and current dataset type for downstream controls
     st.session_state.online_filter = online_filter
@@ -1281,6 +1405,7 @@ def _acbl_report_panel() -> None:
             platinum_events=platinum_events,
             min_skill_z=min_skill_z,
             foresight=foresight,
+            replays=replays,
         )
         st.session_state.acbl_report_cache_key = cache_key
         st.session_state.acbl_club_or_tournament = club_or_tournament
@@ -1374,9 +1499,25 @@ def _acbl_report_panel() -> None:
                         comparator=numeric_comparator,
                     )
 
+            if "Player_ID" in display_df.columns and display_df["Player_ID"].astype(str).str.startswith("S:").any():
+                for rank_col in ("Player_Elo_Rank",):
+                    if rank_col in display_df.columns:
+                        gb.configure_column(
+                            rank_col,
+                            type=['numericColumn', 'numberColumnFilter'],
+                            comparator=JsCode(_REPLAY_RANK_COMPARATOR_JS),
+                            valueFormatter=JsCode(_REPLAY_RANK_FORMATTER_JS),
+                        )
+                if "Player_Name" in display_df.columns:
+                    gb.configure_column("Player_Name", tooltipValueGetter=JsCode(
+                        "function(p){ return (p.data && typeof p.data.Player_ID === 'string' && "
+                        "p.data.Player_ID.startsWith('S:')) ? " + json.dumps(REPLAY_TOOLTIP) + " : null; }"))
+
             # Skip URL cell renderers on the main leaderboard (detail grids still link).
             gb.configure_side_bar()
             gridOptions = gb.build()
+            gridOptions['getRowStyle'] = JsCode(_REPLAY_ROW_STYLE_JS)
+            gridOptions['tooltipShowDelay'] = 300
 
             gridOptions['rowHeight'] = LEADERBOARD_ROW_HEIGHT
             gridOptions['headerHeight'] = 50
@@ -1399,6 +1540,7 @@ def _acbl_report_panel() -> None:
                 st.session_state.get('player_number_filter', ''),
                 strata=strata,
                 platinum_events=platinum_events,
+                replays=replays,
             )
         
             default_sort = default_leaderboard_sort_model(display_df.columns)
@@ -1430,6 +1572,8 @@ def _acbl_report_panel() -> None:
                             player_name = selected_row.get("Player_Name", "Unknown")
                             if not player_id:
                                 st.warning("Missing Player_ID in selected row.")
+                            elif acbl_shadows.is_shadow(player_id):
+                                _render_replay_robot_detail(player_id, remote_payload)
                             else:
                                 scroll_to_here(f"acbl:{club_or_tournament}:player:{player_id}")
                                 _render_vs_morty(player_id, player_name)
@@ -1953,6 +2097,8 @@ def main():
         )
         st.session_state.acbl_min_skill_z = min_skill_z
 
+        _replay_robot_list()
+
         generate_pdf = st.button("Generate PDF", type="primary")
         st.caption("PDF uses the leaderboard's last column sort.")
         
@@ -2011,6 +2157,7 @@ def main():
         "platinum_events": bool(platinum_events),
         "min_skill_z": float(min_skill_z),
         "prior_sessions": int(prior_sessions),
+        "replays": str(st.session_state.get("acbl_replays", "") or ""),
     }
 
     # -------------------------------

@@ -51,6 +51,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import re
 
+import acbl_shadows
 import vs_morty
 
 DATA_ROOT = pathlib.Path(
@@ -1947,6 +1948,22 @@ def _acbl_foresight_stats(
     return cached
 
 
+def _replay_robot_note(replay_ids: tuple[str, ...], *, rating_type: str, identity_search: bool,
+                       platinum_events: bool, pool: dict | None) -> str | None:
+    """Why the requested replay robots are not placed on this leaderboard, or None when they are."""
+    if not replay_ids:
+        return None
+    if rating_type != "Players":
+        return "Replay robots are rated as players; switch Rating type to Players to see them."
+    if identity_search:
+        return "Replay robots are not shown while searching for a player."
+    if platinum_events:
+        return "Replay robots are not rated on Platinum events alone."
+    if pool is None:
+        return "No qualifying players to place the replay robots against."
+    return None
+
+
 @app.get("/acbl/report")
 def acbl_report(
     club_or_tournament: str = Query(..., pattern="^(club|tournament)$"),
@@ -1992,6 +2009,15 @@ def acbl_report(
             "Add Foresight_Z, Lead_Foresight_Z, Guess_Foresight_Z and Home_Edge_Z "
             "(peer z-scores; see foresight.metric_definitions in the response). "
             "Three more scans of the board table."
+        ),
+    ),
+    replays: str = Query(
+        "",
+        description=(
+            "Replay (shadow) robots to place on a Players leaderboard: comma-separated short names "
+            "(MortyAI). Morty AI did not play these sessions; its rating is a performance rating on a "
+            "sample of real sessions with every real rating held fixed, per venue, on the players' scale. "
+            "Real rows are unchanged. Empty: none."
         ),
     ),
 ) -> dict:
@@ -2073,6 +2099,7 @@ def acbl_report(
                     result_df, generated_sql = run_favorite(
                         con, favorites, prompt_ids[0], meta
                     )
+                    result_df, leaderboard_pool = acbl_shadows.split_pool(result_df)
                     foresight_stats, foresight_status = None, {}
                     if foresight:
                         foresight_stats, foresight_status = _acbl_foresight_stats(
@@ -2131,6 +2158,20 @@ def acbl_report(
             )
             if identity_search:
                 result_df = result_df.head(output_top_n)
+            replay_ids = acbl_shadows.parse_ids(replays)
+            replay_note = _replay_robot_note(
+                replay_ids, rating_type=rating_type, identity_search=identity_search,
+                platinum_events=platinum_events, pool=leaderboard_pool,
+            )
+            replay_infos: list[dict] = []
+            shadow_ratings = acbl_shadows.load_ratings(acbl_shadows.data_dir(DATA_ROOT)) if replay_ids else None
+            if replay_ids and replay_note is None:
+                result_df, replay_infos = acbl_shadows.shadow_rows(
+                    result_df, shadow_ratings, "club" if club_or_tournament == "club" else "tournament",
+                    replay_ids, leaderboard_pool, prior_anchor, prior_sessions, output_top_n,
+                )
+                if not replay_infos:
+                    replay_note = "No replay-robot rating for this venue yet."
             t_xover_end = time.perf_counter()
 
             t_serialize_start = time.perf_counter()
@@ -2189,6 +2230,15 @@ def acbl_report(
                         _cached_platinum_events().to_dicts() if platinum_events else []
                     ),
                 },
+                "replay_robots": {
+                    "requested": [acbl_shadows.SHADOW_ROBOTS[i]["short"] for i in replay_ids],
+                    "applied": bool(replay_infos),
+                    "robots": replay_infos,
+                    "note": replay_note,
+                    "caveats": acbl_shadows.CAVEATS if replay_ids else [],
+                    "built_at": (shadow_ratings or {}).get("built_at"),
+                },
+                "pool": leaderboard_pool,
                 "perf": perf,
                 "server": _server_runtime_info(),
             }
