@@ -19,6 +19,7 @@ import os
 os.environ["FOR_DISABLE_CONSOLE_CTRL_HANDLER"] = "1"
 
 import pathlib
+import json
 import re
 import time
 from datetime import datetime, timezone
@@ -102,6 +103,21 @@ BRILL_URL_PARAMS = {
     # Replay robots shown beside the entrants: comma-separated short names (MortyAI,MortyAINovel); none by default.
     "replays": {"session_key": "brill_replays", "parser": str, "default": ""},
 }
+
+# What a replay robot is, for the sidebar list and the "Robot (replay)" type in the grids (user, 2026-12-16:
+# "replay robots needs a tooltip to explain itself").
+REPLAY_TOOLTIP = (
+    "Robots that didn't play these events. Their current version bid South's hand on every board after the fact, "
+    "Brill's robots bid the other hands and played the cards, and each result is scored against the real field. "
+    "They never change any real player's score, rank or Elo; their rank shows where they would have placed."
+)
+
+# Hover text on the Type cell of a replay robot row.
+_REPLAY_TYPE_TOOLTIP = JsCode("""
+function(params) {
+    return params.value === '""" + brill_shadows.SHADOW_TYPE + """' ? """ + json.dumps(REPLAY_TOOLTIP) + """ : null;
+}
+""")
 
 # Replay (shadow) robot rows: tinted and italic in every grid.
 _REPLAY_ROW_STYLE = JsCode("""
@@ -209,6 +225,8 @@ def _configure_columns(gb: GridOptionsBuilder, display_df: pd.DataFrame, hidden:
             gb.configure_column(col, type=["numericColumn", "numberColumnFilter"], comparator=numeric_comparator)
         if col.endswith("_URL"):
             gb.configure_column(col, cellRenderer=_URL_CELL_RENDERER, width=150)
+    if "Type" in display_df.columns:
+        gb.configure_column("Type", tooltipValueGetter=_REPLAY_TYPE_TOOLTIP)
     for col in hidden:
         if col in display_df.columns:
             gb.configure_column(col, hide=True)
@@ -235,6 +253,7 @@ def _leaderboard_grid(df: pl.DataFrame, key: str, rank_column: str) -> Any:
     grid_options = gb.build()
     grid_options["onRowClicked"] = _ranking_row_click_jscode()
     grid_options["getRowStyle"] = _REPLAY_ROW_STYLE
+    grid_options["tooltipShowDelay"] = 300
     grid_options["rowHeight"] = LEADERBOARD_ROW_HEIGHT
     grid_options["headerHeight"] = 50
     grid_options["domLayout"] = "normal"
@@ -268,6 +287,7 @@ def _detail_grid(df: pl.DataFrame, key: str, selectable: bool = False, hidden: t
         grid_options["onRowClicked"] = _ranking_row_click_jscode()
     if "Type" in display_df.columns:
         grid_options["getRowStyle"] = _REPLAY_ROW_STYLE
+        grid_options["tooltipShowDelay"] = 300
     grid_options["rowHeight"] = 28
     grid_options["domLayout"] = "normal"
     visible = max(1, min(len(display_df), 25))
@@ -391,12 +411,9 @@ def _replay_robot_list(robots: List[tuple[str, str, str]]) -> tuple[str, ...]:
         st.session_state._brill_replays_seeded = True
     picked = []
     with st.container(border=True):
-        st.markdown("**Replay robots**", help=(
-            "Robots that did not enter the events, shown as if they had: their current model's calls replayed on "
-            "the real boards and scored against the real field. They never change an entrant's score, rank or "
-            f"Elo; their ranks are the places they would have had. [FAQ]({FAQ_LINK})"))
+        st.markdown("**Replay robots**", help=f"{REPLAY_TOOLTIP} [FAQ]({FAQ_LINK})")
         for pid, name, model in robots:
-            if st.checkbox(name, key=f"brill_replay_{shorts[pid]}", help=f"Model: {model}"):
+            if st.checkbox(name, key=f"brill_replay_{shorts[pid]}", help=f"{REPLAY_TOOLTIP}\n\nModel: {model}"):
                 picked.append(pid)
     st.session_state.brill_replays = ",".join(shorts[p] for p in picked)
     return tuple(picked)
