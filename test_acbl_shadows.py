@@ -42,7 +42,7 @@ def test_chess_scale_matches_leaderboard_formula():
 
 def test_real_rows_unchanged_and_robot_placed():
     real, pool = sh.split_pool(board([2200, 1900, 1700, 1600]))
-    out, infos = sh.shadow_rows(real, RATINGS, "club", ("S:MortyAI",), pool, None, 0, top_n=100)
+    out, infos = sh.shadow_rows(real, RATINGS, "club", ("S:MortyAI",), pool, None, 0, top_n=100, display=(POOL["mean"], POOL["sd"]))
     score = sh.chess_scale(1540.3, POOL["mean"], POOL["sd"])  # 1803
     assert infos[0]["score"] == score and infos[0]["as_if_rank"] == 3 and not infos[0]["below_list"]
     assert out.get_column("Player_ID").to_list() == ["1000", "1001", "S:MortyAI", "1002", "1003"]
@@ -52,7 +52,7 @@ def test_real_rows_unchanged_and_robot_placed():
 
 def test_robot_below_full_list():
     real, pool = sh.split_pool(board([2400, 2300]))
-    out, infos = sh.shadow_rows(real, RATINGS, "tournament", ("S:MortyAI",), pool, None, 0, top_n=2)
+    out, infos = sh.shadow_rows(real, RATINGS, "tournament", ("S:MortyAI",), pool, None, 0, top_n=2, display=(POOL["mean"], POOL["sd"]))
     assert infos[0]["below_list"] and infos[0]["as_if_rank"] == 3
     assert out.get_column("Player_ID").to_list()[-1] == "S:MortyAI"
     assert 0 < infos[0]["pool_top_pct"] < 50
@@ -60,17 +60,17 @@ def test_robot_below_full_list():
 
 def test_venues_never_blended():
     real, pool = sh.split_pool(board([1700]))
-    _, club = sh.shadow_rows(real, RATINGS, "club", ("S:MortyAI",), pool, None, 0, 100)
-    _, tour = sh.shadow_rows(real, RATINGS, "tournament", ("S:MortyAI",), pool, None, 0, 100)
+    _, club = sh.shadow_rows(real, RATINGS, "club", ("S:MortyAI",), pool, None, 0, 100, (POOL["mean"], POOL["sd"]))
+    _, tour = sh.shadow_rows(real, RATINGS, "tournament", ("S:MortyAI",), pool, None, 0, 100, (POOL["mean"], POOL["sd"]))
     assert club[0]["rating"] == 1540.3 and tour[0]["rating"] == 1549.4
     assert club[0]["coverage"].startswith("club,") and tour[0]["coverage"].startswith("tournament,")
 
 
 def test_no_rows_without_rating_or_ids():
     real, pool = sh.split_pool(board([1700]))
-    assert sh.shadow_rows(real, RATINGS, "club", (), pool, None, 0, 100)[1] == []
-    assert sh.shadow_rows(real, {"acbl": {}}, "club", ("S:MortyAI",), pool, None, 0, 100)[1] == []
-    assert sh.shadow_rows(real, None, "club", ("S:MortyAI",), pool, None, 0, 100)[0].equals(real)
+    assert sh.shadow_rows(real, RATINGS, "club", (), pool, None, 0, 100, (POOL["mean"], POOL["sd"]))[1] == []
+    assert sh.shadow_rows(real, {"acbl": {}}, "club", ("S:MortyAI",), pool, None, 0, 100, (POOL["mean"], POOL["sd"]))[1] == []
+    assert sh.shadow_rows(real, None, "club", ("S:MortyAI",), pool, None, 0, 100, (POOL["mean"], POOL["sd"]))[0].equals(real)
 
 
 def test_shrinkage_applied_like_real_players():

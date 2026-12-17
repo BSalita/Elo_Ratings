@@ -32,12 +32,12 @@ class DetailIdTypeTests(unittest.TestCase):
     def test_integer_and_string_ids(self) -> None:
         for dtype in (pl.Int32, pl.Int64, pl.Utf8):
             df = _frame(dtype)
-            player = api._build_player_detail(df, "2663279", RATING)
+            player = api._build_player_detail(df, "2663279", RATING, "club")
             self.assertEqual(player.height, 1, dtype)
             self.assertEqual(player["Seat"].to_list(), ["N"])
-            self.assertEqual(api._build_pair_detail(df, "2663279-2663281", RATING).height, 1, dtype)
-            self.assertEqual(api._build_pair_detail(df, "2663282-2663280", RATING).height, 1, dtype)
-            self.assertEqual(api._build_player_detail(df, "9999999", RATING).height, 0, dtype)
+            self.assertEqual(api._build_pair_detail(df, "2663279-2663281", RATING, "club").height, 1, dtype)
+            self.assertEqual(api._build_pair_detail(df, "2663282-2663280", RATING, "club").height, 1, dtype)
+            self.assertEqual(api._build_player_detail(df, "9999999", RATING, "club").height, 0, dtype)
 
 
 if __name__ == "__main__":

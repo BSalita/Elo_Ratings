@@ -52,6 +52,7 @@ from pydantic import BaseModel, Field
 import re
 
 import acbl_shadows
+from acbl_display_scale import display_scale
 import vs_morty
 
 DATA_ROOT = pathlib.Path(
@@ -529,8 +530,11 @@ def acbl_favorites_meta(
     prior_anchor: float | None,
     prior_sessions: int,
     min_skill_z: float,
+    club_or_tournament: str,
 ) -> dict:
-    """Sidebar/API widgets become brace-macro values for default.acbl.favorites.json."""
+    """Sidebar/API widgets become brace-macro values for default.acbl.favorites.json.
+
+    Display_Mean / Display_SD: the frozen display scale of the event type and entity (acbl_display_scale)."""
     elo_cols = get_elo_column_names(elo_rating_type)
     player_pattern = elo_cols.get("player_pattern")
     if rating_type == "Players" and not player_pattern:
@@ -541,6 +545,7 @@ def acbl_favorites_meta(
             return player_pattern.format(pos=pos)
         return "NULL"
 
+    display_mean, display_sd = display_scale(club_or_tournament, "player" if rating_type == "Players" else "pair")
     suffix = ""
     if player_pattern and "{pos}" in player_pattern:
         suffix = player_pattern.split("{pos}", 1)[1]
@@ -559,6 +564,8 @@ def acbl_favorites_meta(
         "Elo_Col_W": player_col("W"),
         "Elo_Col_NS": elo_cols.get("pair_ns") or "NULL",
         "Elo_Col_EW": elo_cols.get("pair_ew") or "NULL",
+        "Display_Mean": repr(float(display_mean)),
+        "Display_SD": repr(float(display_sd)),
     }
 
 
@@ -1295,26 +1302,6 @@ def _server_runtime_info() -> dict:
 
 
 
-def _detail_chess_calibration(df: pl.DataFrame, cols: list[str]) -> tuple[float | None, float | None]:
-    """Population mean / stdev over the per-board running-Elo columns.
-
-    Used to z-score the detail grids onto the same chess scale as the
-    leaderboards. The basis here is the per-board running rating (all seats /
-    sides, full frame) rather than the leaderboard's per-entity Latest, so a
-    given entity's number can differ slightly between the two views; both are
-    anchored at CHESS_DISPLAY_MEAN with the same title bands.
-    """
-    present = [c for c in cols if c in df.columns]
-    if not present:
-        return (None, None)
-    stacked = pl.concat([df.get_column(c).cast(pl.Float64) for c in present])
-    stacked = stacked.drop_nulls().drop_nans()
-    if stacked.len() < 2:
-        return (None, None)
-    sd = float(stacked.std(ddof=0))
-    return (float(stacked.mean()), sd if sd > 0 else None)
-
-
 def _standardize_detail(detail: pl.DataFrame, pop_mean: float | None, pop_sd: float | None) -> pl.DataFrame:
     """Z-score Elo_Before/After onto the chess scale and add a Title column.
 
@@ -1356,7 +1343,7 @@ def _player_id_is(df: pl.DataFrame, column: str, player_id: str) -> pl.Expr:
     return pl.col(column) == player_id
 
 
-def _build_player_detail(df: pl.DataFrame, player_id: str, elo_rating_type: str) -> pl.DataFrame:
+def _build_player_detail(df: pl.DataFrame, player_id: str, elo_rating_type: str, club_or_tournament: str) -> pl.DataFrame:
     elo_columns = get_elo_column_names(elo_rating_type)
     frames: list[pl.DataFrame] = []
     for pos in "NESW":
@@ -1419,14 +1406,12 @@ def _build_player_detail(df: pl.DataFrame, player_id: str, elo_rating_type: str)
     detail = detail.sort(sort_cols, descending=sort_desc)
     if "Elo_Before" in detail.columns and "Elo_After" in detail.columns:
         detail = detail.with_columns((pl.col("Elo_After") - pl.col("Elo_Before")).alias("Elo_Delta"))
-    pattern = elo_columns["player_pattern"]
-    after_cols = [pattern.format(pos=p) for p in "NESW"] if pattern else []
-    pop_mean, pop_sd = _detail_chess_calibration(df, after_cols)
+    pop_mean, pop_sd = display_scale(club_or_tournament, "player")
     detail = _standardize_detail(detail, pop_mean, pop_sd)
     return detail
 
 
-def _build_pair_detail(df: pl.DataFrame, pair_ids: str, elo_rating_type: str) -> pl.DataFrame:
+def _build_pair_detail(df: pl.DataFrame, pair_ids: str, elo_rating_type: str, club_or_tournament: str) -> pl.DataFrame:
     if "-" not in pair_ids:
         return pl.DataFrame()
     player_a, player_b = pair_ids.split("-", 1)
@@ -1499,8 +1484,7 @@ def _build_pair_detail(df: pl.DataFrame, pair_ids: str, elo_rating_type: str) ->
     detail = detail.sort(sort_cols, descending=sort_desc)
     if "Elo_Before" in detail.columns and "Elo_After" in detail.columns:
         detail = detail.with_columns((pl.col("Elo_After") - pl.col("Elo_Before")).alias("Elo_Delta"))
-    after_cols = [c for c in (elo_columns.get("pair_ns"), elo_columns.get("pair_ew")) if c]
-    pop_mean, pop_sd = _detail_chess_calibration(df, after_cols)
+    pop_mean, pop_sd = display_scale(club_or_tournament, "pair")
     detail = _standardize_detail(detail, pop_mean, pop_sd)
     return detail
 
@@ -1724,9 +1708,7 @@ def _crossover_metrics(
     long_df = long.collect(engine="streaming")
     if long_df.is_empty():
         return empty
-    elo_vals = long_df.get_column("Elo").drop_nulls().drop_nans()
-    pop_mean = float(elo_vals.mean()) if elo_vals.len() else None
-    pop_sd = float(elo_vals.std(ddof=0)) if elo_vals.len() >= 2 else None
+    pop_mean, pop_sd = display_scale(other_event, "player" if rating_type == "Players" else "pair")
 
     agg = long_df.group_by(id_name).agg(
         pl.col("session_id").n_unique().cast(pl.Int64).alias(count_col),
@@ -2078,6 +2060,7 @@ def acbl_report(
                     prior_anchor=prior_anchor,
                     prior_sessions=prior_sessions,
                     min_skill_z=min_skill_z,
+                    club_or_tournament=club_or_tournament,
                 )
                 prompt_ids = button_prompt_ids(favorites, "Leaderboard", meta)
                 with _DB_LOCK:
@@ -2169,6 +2152,7 @@ def acbl_report(
                 result_df, replay_infos = acbl_shadows.shadow_rows(
                     result_df, shadow_ratings, "club" if club_or_tournament == "club" else "tournament",
                     replay_ids, leaderboard_pool, prior_anchor, prior_sessions, output_top_n,
+                    display_scale(club_or_tournament, "player"),
                 )
                 if not replay_infos:
                     replay_note = "No replay-robot rating for this venue yet."
@@ -2340,6 +2324,7 @@ def acbl_sql(
                     prior_anchor=prior_anchor,
                     prior_sessions=prior_sessions,
                     min_skill_z=min_skill_z,
+                    club_or_tournament=club_or_tournament,
                 )
                 with _DB_LOCK:
                     if rating_type == "Players" or "clone_ratings" in sql.lower():
@@ -2430,11 +2415,13 @@ def acbl_detail(
             if rating_type == "Players":
                 if not player_id:
                     raise HTTPException(status_code=400, detail="player_id is required for Players detail.")
-                detail = _build_player_detail(df, player_id=str(player_id), elo_rating_type=elo_rating_type)
+                detail = _build_player_detail(df, player_id=str(player_id), elo_rating_type=elo_rating_type,
+                                              club_or_tournament=club_or_tournament)
             else:
                 if not pair_ids:
                     raise HTTPException(status_code=400, detail="pair_ids is required for Pairs detail.")
-                detail = _build_pair_detail(df, pair_ids=str(pair_ids), elo_rating_type=elo_rating_type)
+                detail = _build_pair_detail(df, pair_ids=str(pair_ids), elo_rating_type=elo_rating_type,
+                                            club_or_tournament=club_or_tournament)
             detail = _attach_detail_awards(
                 detail,
                 club_or_tournament=club_or_tournament,

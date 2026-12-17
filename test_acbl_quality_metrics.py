@@ -99,6 +99,7 @@ def _meta(*, rating_type: str = "Players", min_skill_z: float = SKILL_GATE_DISAB
         prior_anchor=None,
         prior_sessions=0,
         min_skill_z=min_skill_z,
+        club_or_tournament="club",
     )
 
 

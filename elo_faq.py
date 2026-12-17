@@ -201,9 +201,20 @@ _ACBL: List[Section] = [
         ("start-rating", "Where does a new player's first rating come from?",
          "From their ACBL masterpoints at the time, so a newcomer with many masterpoints starts higher "
          "than a beginner. After that, only results move the rating."),
-        ("club-vs-tournament", "Why do I have different club and tournament ratings?",
-         "They are separate ratings from separate results. Club games and tournaments have different "
-         "fields and different stakes, so mixing them would blur both."),
+        ("club-vs-tournament", "Are club and tournament ratings separate?",
+         "Since 2026-11-25 each player has one rating, fed by club and tournament results together in date "
+         "order. **Event type** chooses which sessions are listed and counted (sessions played, averages, "
+         "ranks among the players listed) and the scale the number is shown on; it is the same underlying "
+         "rating. Pair ratings are still separate for club and tournament."),
+        ("steady-ratings", "Why did every rating change on 2026-12-17?",
+         "Two changes made the ratings steadier, tested on a time-ordered holdout before they were adopted. "
+         "The rating step now falls smoothly with boards played (K = max(4, 36 / sqrt(1 + boards / 40))) "
+         "instead of 36 for a player's first 200 boards and 6 after; it predicted later results better and "
+         "moves an established player less per session. And the displayed scale is now fixed per event type "
+         "(1500 + 400 × (rating − mean) / SD over players with 10+ sessions there): before, the mean and SD "
+         "were recomputed over whoever a view listed, so a player's number moved when the filters changed, "
+         "by a median of 55 points between Minimum sessions 10 and 30. The scale is rechecked quarterly. "
+         "The recalculation moved everyone once."),
         ("players-vs-pairs", "What is the difference between Players and Pairs?",
          "**Players** rates each person from all partnerships. **Pairs** rates a partnership from the "
          "sessions the two played together."),
@@ -240,8 +251,7 @@ _ACBL: List[Section] = [
          "partner of the field's average strength. Club and tournament are rated separately and never mixed. "
          "It never changes anyone else's rating or rank. Its rank, in parentheses, is the place it would hold "
          "in the list; when it falls below the list, the line above the table gives its approximate place "
-         "among all rated players. The displayed Elo is scaled over the players the filters keep, so its "
-         "number moves with the filters like everyone's."),
+         "among all rated players. Like everyone's, its displayed Elo uses the event type's fixed scale."),
         ("psych-and-wrong-bids", "Why are there no psych-bid or off-system figures here, as on Brill?",
          "ACBL results record the final contract but not the auction, so there is no way to see which calls "
          "were made. The Brill app has those figures because Brill publishes every auction."),
@@ -276,6 +286,16 @@ _FFBRIDGE: List[Section] = [
          "does not put someone at the top. Higher values pull harder; 0 turns it off."),
         ("season", "Why does the date range mention July 1?",
          "The FFBridge season runs from July 1 to May 31, and official ratings change each July 1."),
+        ("steady-ratings", "Why did every rating change on 2026-12-17?",
+         "Two changes made the ratings steadier, tested on a time-ordered holdout before they were adopted. "
+         "The rating step now falls smoothly with sessions played (K = max(12, 96 / sqrt(1 + sessions / 3))) "
+         "instead of 96 for a player's first 10 sessions and 24 after; it predicted later results slightly "
+         "better. And the displayed scale is now fixed (1500 + 400 × (rating − mean) / SD over players with 5+ "
+         "sessions) instead of recomputed at every build. The scale is rechecked quarterly. The recalculation "
+         "moved everyone once."),
+        ("psych-and-wrong-bids", "Why are there no psych-bid or off-system figures here, as on Brill?",
+         "FFBridge results record the final contract but not the auction, so there is no way to see which calls "
+         "were made. The Brill app has those figures because Brill publishes every auction."),
     ]),
     ("Data", [
         ("source", "Where does the data come from?",

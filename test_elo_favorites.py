@@ -109,6 +109,7 @@ def _acbl_meta(**overrides) -> dict:
         prior_anchor=None,
         prior_sessions=0,
         min_skill_z=-90.0,
+        club_or_tournament="club",
     )
     meta.update(overrides)
     return meta
@@ -216,6 +217,7 @@ class AcblGoldenRowTests(unittest.TestCase):
             prior_anchor=None,
             prior_sessions=0,
             min_skill_z=-90.0,
+            club_or_tournament="club",
         )
         sql = process_sql_macros(vetted_prompt_sql(favorites, "Top_Players"), meta)
         self.assertIn("Elo_R_N_Before", sql)

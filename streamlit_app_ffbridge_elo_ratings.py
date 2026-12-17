@@ -118,6 +118,7 @@ from elo_filter_common import filter_ffbridge_leaderboard
 # Import API adapters
 import elo_ffbridge_classic as classic_api
 import elo_ffbridge_lancelot as lancelot_api
+import ffbridge_display_scale
 
 # Headless report core exposed through the Elo API and MortyBridgeMCP: persisted-parquet cache
 # resolution, date ranges, percentage filter, and the leaderboard SQL live in
@@ -1055,8 +1056,8 @@ def _standardize_elo_frames(
 ) -> Tuple[pl.DataFrame, pl.DataFrame]:
     """Affine-map all Elo columns onto the common chess scale (mean/sd anchored).
 
-    Computes the player population mean/sd separately for scratch and handicap,
-    then applies ``CHESS_DISPLAY_MEAN + z * CHESS_DISPLAY_SD`` (clamped 0-3500)
+    Uses the frozen mean/sd of ffbridge_display_scale (separately for scratch and handicap; before 2026-12-17 the
+    player population's own mean/sd at each build), then applies ``CHESS_DISPLAY_MEAN + z * CHESS_DISPLAY_SD`` (clamped 0-3500)
     to every stored Elo column. Pair and selected columns reuse the matching
     scratch/handicap transform so the whole frame stays on one coherent scale.
     """
@@ -1064,13 +1065,8 @@ def _standardize_elo_frames(
         return results_df, players_df
 
     def _stats(col: str) -> Tuple[float, float]:
-        sub = players_df.filter(pl.col('games_played') >= _STANDARDIZE_MIN_GAMES)
-        if sub.height < 10:
-            sub = players_df
-        m = sub.select(pl.col(col).mean()).item()
-        s = sub.select(pl.col(col).std(ddof=0)).item()
-        return (float(m) if m is not None else CHESS_DISPLAY_MEAN,
-                float(s) if s is not None else 0.0)
+        # Frozen since 2026-12-17 (ffbridge_display_scale), no longer the population of this build.
+        return ffbridge_display_scale.display_scale('scratch' if col == 'scratch_elo' else 'handicap')
 
     def _aff(col: str, mean: float, sd: float) -> pl.Expr:
         if sd and sd > 0:
@@ -1726,7 +1722,8 @@ def process_tournaments_to_elo(
 
     # --- Unified z-score -> chess scale (aligns FFBridge with ACBL + chess) ---
     # Standardize every stored Elo column to mean CHESS_DISPLAY_MEAN, sd
-    # CHESS_DISPLAY_SD using the player population's own mean/sd. z-score is
+    # CHESS_DISPLAY_SD using the frozen mean/sd of ffbridge_display_scale (the
+    # player population's own mean/sd before 2026-12-17). z-score is
     # scale-invariant, so the prior x2 chess scaling cancels out and the result
     # is identical to standardizing the raw ratings. Scratch and handicap are
     # standardized against their own populations; pair / selected columns reuse
@@ -1771,8 +1768,8 @@ def _elo_cache_meta_paths(api_key: str, fetch_iv: bool) -> List[pathlib.Path]:
     seen: set[pathlib.Path] = set()
     paths: List[pathlib.Path] = []
     for pattern in (
-        f"elo_full_v12_{api_key}_iv_{iv}.meta.json",
-        f"elo_full_v12_{api_key}_*_iv_{iv}.meta.json",
+        f"elo_full_v13_{api_key}_iv_{iv}.meta.json",
+        f"elo_full_v13_{api_key}_*_iv_{iv}.meta.json",
     ):
         for meta_path in _FFBRIDGE_ELO_CACHE_DIR.glob(pattern):
             if meta_path not in seen:
@@ -2572,10 +2569,10 @@ def _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4) -> None:
                 st.caption("Shrinkage disabled (prior_sessions=0). Headline shows Raw Elo.")
 
             st.caption(
-                " Elo is standardized to a chess-style scale (mean **1500**, "
-                "sd **400**) so it lines up with the ACBL app and chess; the "
-                "**Title** column uses standard bands (≥2400 IM, ≥2500 GM, "
-                "≥2600 SGM). A given title means the same percentile everywhere."
+                " Elo is shown on a chess-style scale, 1500 + 400 × (rating − mean) / SD, with the "
+                "mean and SD fixed (players with 5+ sessions, frozen 2026-12-17, rechecked quarterly), "
+                "so your number moves only when your rating does. The **Title** column uses "
+                "standard bands (≥2400 IM, ≥2500 GM, ≥2600 SGM)."
             )
             st.caption(
                 "**Clone_Elo** is the rating this player would have partnered "
@@ -2800,10 +2797,10 @@ def _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4) -> None:
                 st.caption("Shrinkage disabled (prior_sessions=0). Headline shows Raw Elo.")
 
             st.caption(
-                " Elo is standardized to a chess-style scale (mean **1500**, "
-                "sd **400**) so it lines up with the ACBL app and chess; the "
-                "**Title** column uses standard bands (≥2400 IM, ≥2500 GM, "
-                "≥2600 SGM). A given title means the same percentile everywhere."
+                " Elo is shown on a chess-style scale, 1500 + 400 × (rating − mean) / SD, with the "
+                "mean and SD fixed (players with 5+ sessions, frozen 2026-12-17, rechecked quarterly), "
+                "so your number moves only when your rating does. The **Title** column uses "
+                "standard bands (≥2400 IM, ≥2500 GM, ≥2600 SGM)."
             )
 
             if sql_query:

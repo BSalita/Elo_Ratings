@@ -119,8 +119,12 @@ def _normal_upper(z: float) -> float:
 
 
 def shadow_rows(result: pl.DataFrame, ratings: dict | None, venue: str, ids: tuple[str, ...], pool: dict | None,
-                prior_anchor: float | None, prior_sessions: int, top_n: int) -> tuple[pl.DataFrame, list[dict]]:
+                prior_anchor: float | None, prior_sessions: int, top_n: int,
+                display: tuple[float, float]) -> tuple[pl.DataFrame, list[dict]]:
     """The leaderboard with the chosen replay robots placed by their score, and one info dict per robot shown.
+
+    display: the frozen (mean, SD) the leaderboard's Elo uses (acbl_display_scale); pool: the listed pool's mean,
+    SD and size, used only for the robot's approximate place in the pool.
 
     Real rows keep their values, ranks and order. A robot's Player_Elo_Rank is its as-if place among the listed
     rows (the first real row it outscores); below the listed rows it is top_n + 1 and `below_list` is set, with
@@ -137,7 +141,7 @@ def shadow_rows(result: pl.DataFrame, ratings: dict | None, venue: str, ids: tup
         meta = SHADOW_ROBOTS[pid]
         n = int(r["sessions"])
         pub = published(float(r["rating"]), n, prior_anchor, prior_sessions)
-        score = chess_scale(pub, pool["mean"], pool["sd"])
+        score = chess_scale(pub, *display)
         better = int((scores > score).sum())
         below = result.height >= top_n and better >= result.height
         rank = top_n + 1 if below else better + 1
@@ -145,8 +149,8 @@ def shadow_rows(result: pl.DataFrame, ratings: dict | None, venue: str, ids: tup
         info = {
             "player_id": pid, "name": meta["name"], "venue": venue, "scale": r.get("scale", "players"),
             "rating": r["rating"], "lo": r["lo"], "hi": r["hi"],
-            "score": score, "score_lo": chess_scale(published(float(r["lo"]), n, prior_anchor, prior_sessions), pool["mean"], pool["sd"]),
-            "score_hi": chess_scale(published(float(r["hi"]), n, prior_anchor, prior_sessions), pool["mean"], pool["sd"]),
+            "score": score, "score_lo": chess_scale(published(float(r["lo"]), n, prior_anchor, prior_sessions), *display),
+            "score_hi": chess_scale(published(float(r["hi"]), n, prior_anchor, prior_sessions), *display),
             "title": title_for(score), "as_if_rank": rank, "below_list": below,
             "pool_players": pool["players"], "pool_top_pct": round(100 * _normal_upper(z), 1),
             "sessions": n, "boards": r["boards"], "first": r["first"], "last": r["last"],
@@ -154,7 +158,7 @@ def shadow_rows(result: pl.DataFrame, ratings: dict | None, venue: str, ids: tup
             "coverage": coverage_label(venue, r),
         }
         infos.append(info)
-        rows.append({"Player_Elo_Rank": rank, "Player_Elo_Score": score, "Player_Elo_Raw": chess_scale(float(r["rating"]), pool["mean"], pool["sd"]),
+        rows.append({"Player_Elo_Rank": rank, "Player_Elo_Score": score, "Player_Elo_Raw": chess_scale(float(r["rating"]), *display),
                      "Player_Elo_Published": score, "Title": info["title"], "Player_ID": pid, "Player_Name": meta["name"],
                      "Sessions_Played": n, "Replay_Coverage": info["coverage"]})
     if not rows:

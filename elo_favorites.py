@@ -35,6 +35,8 @@ ACBL_MACRO_KEYS = frozenset({
     "Elo_Col_W",
     "Elo_Col_NS",
     "Elo_Col_EW",
+    "Display_Mean",
+    "Display_SD",
 })
 
 FFBRIDGE_MACRO_KEYS = frozenset({

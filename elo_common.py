@@ -29,19 +29,18 @@ DEFAULT_ELO = 1200.0
 K_FACTOR = 32.0
 PERFORMANCE_SCALING = 400  # Standard Elo scaling factor
 
-# FFBridge session Elo K (elo/FFBRIDGE_ELO_BENCHMARK.md, 2026-11-25): K 24,
-# 4x while a player has fewer than 10 rated sessions (was K 32 throughout).
-# Chosen on 2025, tested on 2026: club-session rank Spearman 0.525 -> 0.533.
-FFBRIDGE_K_FACTOR = 24.0
-FFBRIDGE_PROVISIONAL_BOOST = 4.0
-FFBRIDGE_PROVISIONAL_SESSIONS = 10
+# FFBridge session Elo K. Since 2026-12-17 (src/elo-parity-study, user "Yes, as recommended") it falls
+# with sessions played: K = max(12, 96 / sqrt(1 + n / 3)). Holdout 2026-07 to 11: established-player
+# pairwise log loss -0.0008 (95% range below zero), one-session swing p90 36 -> 34 displayed points.
+# Before: K 24, 4x for a player's first 10 sessions (2026-11-25, FFBRIDGE_ELO_BENCHMARK.md).
+FFBRIDGE_K_START = 96.0
+FFBRIDGE_K_DECAY_SESSIONS = 3.0
+FFBRIDGE_K_FLOOR = 12.0
 
 
 def ffbridge_k_factor(sessions_played: int) -> float:
     """K for an FFBridge player who has ``sessions_played`` rated sessions before this one."""
-    if sessions_played < FFBRIDGE_PROVISIONAL_SESSIONS:
-        return FFBRIDGE_K_FACTOR * FFBRIDGE_PROVISIONAL_BOOST
-    return FFBRIDGE_K_FACTOR
+    return max(FFBRIDGE_K_FLOOR, FFBRIDGE_K_START / math.sqrt(1.0 + sessions_played / FFBRIDGE_K_DECAY_SESSIONS))
 
 # -------------------------------
 # Field-strength K-dampening (the "weak-field inflation" fix)

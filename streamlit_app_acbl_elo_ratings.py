@@ -1346,12 +1346,12 @@ def _acbl_report_panel() -> None:
 
     # Explain the unified chess-anchored Elo scale + titles.
     st.caption(
-        "♟️ **Elo** is standardized to a chess-style scale (mean **1500**, "
-        "sd **400**) so it is directly comparable with the FFBridge app and "
-        "chess: the **Title** column uses standard bands "
-        "(≥2400 IM, ≥2500 GM, ≥2600 SGM; 1400–1599 Novice, etc.). Because "
-        "it is a z-score over the qualifying pool, a given title means the "
-        "same percentile in ACBL, FFBridge, and chess."
+        "♟️ **Elo** is shown on a chess-style scale: 1500 + 400 × (rating − mean) / SD, "
+        "with the mean and SD fixed per event type and for players or pairs (players with "
+        "10+ sessions there, frozen 2026-12-17, rechecked quarterly). Your number does "
+        "not move when you change the filters; it moves only when your rating does. The "
+        "**Title** column uses standard bands (≥2400 IM, ≥2500 GM, ≥2600 SGM; "
+        "1400–1599 Novice, etc.)."
     )
     st.caption(
         "**Clone_Elo** is the rating this player would have partnered with a "
