@@ -96,6 +96,7 @@ from elo_filter_common import (
 from elo_session_common import summarize_acbl_sessions
 from streamlit_scroll import scroll_to_here
 import acbl_shadows
+import field_skills
 from replay_ui import REPLAY_RANK_COMPARATOR_JS, REPLAY_RANK_FORMATTER_JS, REPLAY_ROW_STYLE_JS
 
 logger = logging.getLogger(__name__)
@@ -134,6 +135,7 @@ def _fetch_remote_report_table(
     min_skill_z: float | None = None,
     foresight: bool = False,
     replays: str = "",
+    field_skills_on: bool = False,
 ) -> tuple[pl.DataFrame, dict]:
     """Fetch pre-aggregated report rows from the ACBL API service.
 
@@ -172,6 +174,8 @@ def _fetch_remote_report_table(
         params["foresight"] = True
     if replays:
         params["replays"] = replays
+    if field_skills_on:
+        params["field_skills"] = True
 
     timeout_connect = int(os.getenv("ACBL_API_CONNECT_TIMEOUT_SECONDS", "15"))
     timeout_read = int(os.getenv("ACBL_API_TIMEOUT_SECONDS", "600"))
@@ -837,6 +841,7 @@ def _acbl_report_fetch_signature(
     min_skill_z: float | None = None,
     foresight: bool = False,
     replays: str = "",
+    field_skills_on: bool = False,
 ) -> str:
     return json.dumps(
         {
@@ -855,6 +860,7 @@ def _acbl_report_fetch_signature(
             "min_skill_z": None if min_skill_z is None else float(min_skill_z),
             "foresight": bool(foresight),
             "replays": replays,
+            "field_skills": bool(field_skills_on),
         },
         sort_keys=True,
     )
@@ -877,6 +883,7 @@ def _acbl_report_cache_key(
     min_skill_z: float | None = None,
     foresight: bool = False,
     replays: str = "",
+    field_skills_on: bool = False,
 ) -> str:
     plat = "plat1" if platinum_events else "plat0"
     skill = "off" if min_skill_z is None or float(min_skill_z) <= SKILL_GATE_DISABLED else f"{float(min_skill_z):.2f}"
@@ -885,6 +892,7 @@ def _acbl_report_cache_key(
         f"{rating_method}_{moving_avg_days}_{elo_rating_type}_{date_range}_"
         f"{online_filter}_{strata}_{masterpoints_filter}_prior{prior_sessions}_{plat}_z{skill}"
         f"{'_foresight' if foresight else ''}{'_replays_' + replays if replays else ''}"
+        f"{'_field' if field_skills_on else ''}"
     )
 
 
@@ -1075,6 +1083,12 @@ ACBL_URL_PARAMS = {
         "parser": str,
         "default": "",
     },
+    # Bidding, declarer, defense and lead figures against the field on the same boards (off by default: one more scan).
+    "field": {
+        "session_key": "acbl_field_skills",
+        "parser": coerce_bool,
+        "default": False,
+    },
 }
 
 # What a replay robot is, for the sidebar list and the tinted rows.
@@ -1169,6 +1183,7 @@ def _acbl_report_panel() -> None:
     min_skill_z = float(ctx.get("min_skill_z", default_min_skill_z(club_or_tournament)))
     foresight = bool(st.session_state.get("acbl_show_foresight", False))
     replays = str(ctx.get("replays", "") or "")
+    field_skills_on = bool(ctx.get("field_skills", False))
 
     prior_sessions = int(st.session_state.get("acbl_prior_sessions", ACBL_DEFAULT_PRIOR_SESSIONS))
     masterpoints_filter = st.session_state.get("masterpoints_filter", "All")
@@ -1188,6 +1203,7 @@ def _acbl_report_panel() -> None:
         min_skill_z=min_skill_z,
         foresight=foresight,
         replays=replays,
+        field_skills_on=field_skills_on,
     )
     cached_fetch = st.session_state.get("_acbl_report_fetch_cache")
     if (
@@ -1222,6 +1238,7 @@ def _acbl_report_panel() -> None:
                     min_skill_z=min_skill_z,
                     foresight=foresight,
                     replays=replays,
+                    field_skills_on=field_skills_on,
                 )
         except Exception as exc:
             st.error(str(exc))
@@ -1332,6 +1349,9 @@ def _acbl_report_panel() -> None:
     if foresight and isinstance(foresight_info, dict):
         st.caption(foresight_caption(foresight_info.get("status") or {}))
     _replay_robot_caption(remote_payload, int(top_n))
+    field_info = remote_payload.get("field_skills", {}) if isinstance(remote_payload, dict) else {}
+    if field_skills_on and isinstance(field_info, dict):
+        st.caption(field_skills.field_caption(field_info.get("status") or {}))
 
     # Store online filter and current dataset type for downstream controls
     st.session_state.online_filter = online_filter
@@ -1374,6 +1394,7 @@ def _acbl_report_panel() -> None:
             min_skill_z=min_skill_z,
             foresight=foresight,
             replays=replays,
+            field_skills_on=field_skills_on,
         )
         st.session_state.acbl_report_cache_key = cache_key
         st.session_state.acbl_club_or_tournament = club_or_tournament
@@ -2066,6 +2087,15 @@ def main():
         st.session_state.acbl_min_skill_z = min_skill_z
 
         _replay_robot_list()
+        st.checkbox(
+            "Bidding and play vs the field",
+            key="acbl_field_skills",
+            help=(
+                "Adds Bid_DD_Pct (each contract scored at double dummy and matchpointed against the other tables on "
+                "the board, 50 = field), Declarer_vs_Field, Defense_vs_Field and Lead_Cost_vs_Field (tricks against "
+                "the other tables on the same board), with 95% half-widths. Slower: one more pass over the boards."
+            ),
+        )
 
         generate_pdf = st.button("Generate PDF", type="primary")
         st.caption("PDF uses the leaderboard's last column sort.")
@@ -2126,6 +2156,7 @@ def main():
         "min_skill_z": float(min_skill_z),
         "prior_sessions": int(prior_sessions),
         "replays": str(st.session_state.get("acbl_replays", "") or ""),
+        "field_skills": bool(st.session_state.get("acbl_field_skills", False)),
     }
 
     # -------------------------------

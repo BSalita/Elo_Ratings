@@ -52,6 +52,7 @@ from pydantic import BaseModel, Field
 import re
 
 import acbl_shadows
+import field_skills
 from acbl_display_scale import display_scale
 import vs_morty
 
@@ -1930,6 +1931,40 @@ def _acbl_foresight_stats(
     return cached
 
 
+_ACBL_FIELD_CACHE: dict = {}
+
+
+def _acbl_field_stats(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    club_or_tournament: str,
+    rating_type: str,
+    session_ids: pl.DataFrame,
+    cache_key: tuple,
+) -> tuple[pl.DataFrame | None, dict[str, str]]:
+    """Field-relative skill statistics (field_skills.py) summed over the view's sessions from the sidecar written by
+    build_acbl_field_skills.py; cached per sidecar and filters. No sidecar: None and a status saying so."""
+    sidecar = field_skills.sidecar_path(DATA_ROOT, club_or_tournament, rating_type)
+    if not sidecar.exists():
+        return None, {"all": f"unavailable: no {sidecar.name} (build_acbl_field_skills.py)"}
+    full_key = (str(sidecar), sidecar.stat().st_mtime, rating_type, cache_key)
+    cached = _ACBL_FIELD_CACHE.get(full_key)
+    if cached is None:
+        con.register("field_sessions", session_ids)
+        try:
+            stats = con.sql(field_skills.sidecar_stats_sql(str(sidecar), "field_sessions")).pl()
+        finally:
+            con.unregister("field_sessions")
+        status = {"bid": "ok", "decl": "ok", "def": "ok",
+                  "lead": "ok" if stats.filter(pl.col("m") == "lead").height else
+                  "unavailable: no lead costs (tournament data has none)"}
+        cached = (stats, status)
+        _ACBL_FIELD_CACHE[full_key] = cached
+        if len(_ACBL_FIELD_CACHE) > 8:
+            _ACBL_FIELD_CACHE.pop(next(iter(_ACBL_FIELD_CACHE)))
+    return cached
+
+
 def _replay_robot_note(replay_ids: tuple[str, ...], *, rating_type: str, identity_search: bool,
                        platinum_events: bool, pool: dict | None) -> str | None:
     """Why the requested replay robots are not placed on this leaderboard, or None when they are."""
@@ -1991,6 +2026,15 @@ def acbl_report(
             "Add Foresight_Z, Lead_Foresight_Z, Guess_Foresight_Z and Home_Edge_Z "
             "(peer z-scores; see foresight.metric_definitions in the response). "
             "Three more scans of the board table."
+        ),
+    ),
+    field_skills_on: bool = Query(
+        False,
+        alias="field_skills",
+        description=(
+            "Add Bid_DD_Pct, Declarer_vs_Field, Defense_vs_Field and Lead_Cost_vs_Field with 95% half-widths "
+            "(each table against the other tables on the same board; see field_skills.metric_definitions in the "
+            "response). One more scan of the board table, cached."
         ),
     ),
     replays: str = Query(
@@ -2102,6 +2146,21 @@ def acbl_report(
                     session_ids_df = con.sql(
                         "SELECT DISTINCT CAST(session_id AS VARCHAR) AS session_id FROM self"
                     ).pl()
+                    field_stats, field_status = None, {}
+                    if field_skills_on:
+                        field_stats, field_status = _acbl_field_stats(
+                            con,
+                            club_or_tournament=club_or_tournament,
+                            rating_type=rating_type,
+                            session_ids=session_ids_df,
+                            cache_key=(
+                                club_or_tournament,
+                                str(parsed_date_from),
+                                online_filter,
+                                strata,
+                                platinum_events,
+                            ),
+                        )
             finally:
                 _teardown_self_view(con)
                 _reset_duckdb_connection()
@@ -2131,6 +2190,10 @@ def acbl_report(
                     foresight_stats,
                     id_column="Player_ID" if rating_type == "Players" else "Pair_IDs",
                     after="Skill_Z",
+                )
+            if field_stats is not None and not result_df.is_empty():
+                result_df = field_skills.attach_field(
+                    result_df, field_stats, id_column="Player_ID" if rating_type == "Players" else "Pair_IDs",
                 )
             result_df = filter_acbl_leaderboard(
                 result_df,
@@ -2213,6 +2276,12 @@ def acbl_report(
                     "events": (
                         _cached_platinum_events().to_dicts() if platinum_events else []
                     ),
+                },
+                "field_skills": {
+                    "applied": bool(field_skills_on),
+                    "status": field_status,
+                    "min_boards": field_skills.FIELD_MIN_BOARDS,
+                    "metric_definitions": field_skills.FIELD_METRIC_DEFINITIONS if field_skills_on else {},
                 },
                 "replay_robots": {
                     "requested": [acbl_shadows.SHADOW_ROBOTS[i]["short"] for i in replay_ids],
