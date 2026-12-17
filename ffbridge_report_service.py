@@ -85,6 +85,13 @@ _FIELD_OUTPUT_COLUMNS = (
     "Defense_vs_Field", "Defense_vs_Field_HW",
     "Lead_Cost_vs_Field", "Lead_Cost_vs_Field_HW",
 )
+# Raw against-the-field sidecar columns (quality caches built from 2026-12-17).
+_FIELD_SIDECAR_COLUMNS = (
+    "bid_dd_pct", "bid_dd_pct_hw",
+    "decl_vs_field", "decl_vs_field_hw",
+    "def_vs_field", "def_vs_field_hw",
+    "lead_vs_field", "lead_vs_field_hw",
+)
 _QUALITY_OUTPUT_COLUMNS = (
     "Quality_Rank",
     "Par_Suit_Rate_Pct",
@@ -565,6 +572,11 @@ def _validate_quality_frame(
     normalized = frame.select(
         pl.col(id_column).cast(pl.Utf8),
         *[pl.col(column).cast(pl.Float64) for column in _QUALITY_METRIC_COLUMNS],
+        *[
+            pl.col(column).cast(pl.Float64)
+            for column in _FIELD_SIDECAR_COLUMNS
+            if column in frame.columns
+        ],
     )
     if normalized.get_column(id_column).n_unique() != normalized.height:
         raise ValueError(

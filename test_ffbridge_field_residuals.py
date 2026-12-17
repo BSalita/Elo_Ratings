@@ -77,3 +77,15 @@ def test_bid_dd_pct(tmp_path):
     assert r["W2"]["bid_dd_pct"] == pytest.approx(1.0)
     p = q.build_pair_sidecar(q.attach_dd_scores(boards(), path))
     assert {row["pair_id"]: row["bid_dd_pct"] for row in p.iter_rows(named=True)}["B"] == pytest.approx(0.5)
+
+
+def test_persisted_sidecar_keeps_field_columns(tmp_path):
+    """The unfiltered leaderboard reads the persisted sidecar: its field columns must survive validation."""
+    import ffbridge_report_service as svc
+    players = q.build_player_sidecar(boards())
+    path = tmp_path / "players.parquet"
+    players.write_parquet(path)
+    out = svc._validate_quality_frame(pl.read_parquet(path), id_column="player_id", path=path)
+    assert set(svc._FIELD_SIDECAR_COLUMNS) & set(players.columns) <= set(out.columns)
+    a1 = out.filter(pl.col("player_id") == "A1").row(0, named=True)
+    assert a1["decl_vs_field"] == pytest.approx(1.0)
