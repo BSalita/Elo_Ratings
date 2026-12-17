@@ -80,6 +80,7 @@ _QUALITY_METRIC_COLUMNS = (
     "sd_lead_cost_avg",
 )
 _FIELD_OUTPUT_COLUMNS = (
+    "Bid_DD_Pct", "Bid_DD_HW",
     "Declarer_vs_Field", "Declarer_vs_Field_HW",
     "Defense_vs_Field", "Defense_vs_Field_HW",
     "Lead_Cost_vs_Field", "Lead_Cost_vs_Field_HW",
@@ -111,6 +112,7 @@ _LEADERBOARD_SORT_ASCENDING = frozenset({
     "DD_Tricks_Diff_Rank",
     "Lead_Cost_Avg",
     "SD_Lead_Cost_Avg",
+    "Lead_Cost_vs_Field",
     "Pct_Stdev",
     "Clone_SD",
     "Title",
@@ -895,11 +897,12 @@ def _attach_quality_sidecar(
     )
     # Against the field (optional: quality caches built before 2026-12-17 lack them).
     field_out = []
-    for raw, col in (("decl_vs_field", "Declarer_vs_Field"), ("def_vs_field", "Defense_vs_Field"),
-                     ("lead_vs_field", "Lead_Cost_vs_Field")):
+    for raw, col, scale, digits in (("bid_dd_pct", "Bid_DD", 100.0, 1), ("decl_vs_field", "Declarer_vs_Field", 1.0, 3),
+                                    ("def_vs_field", "Defense_vs_Field", 1.0, 3),
+                                    ("lead_vs_field", "Lead_Cost_vs_Field", 1.0, 3)):
         for suffix in ("", "_hw"):
-            name = f"{col}{'_HW' if suffix else ''}"
-            field_out.append((pl.col(raw + suffix).round(3) if raw + suffix in joined.columns
+            name = ("Bid_DD_Pct" if not suffix else "Bid_DD_HW") if raw == "bid_dd_pct" else f"{col}{'_HW' if suffix else ''}"
+            field_out.append(((pl.col(raw + suffix) * scale).round(digits) if raw + suffix in joined.columns
                               else pl.lit(None, dtype=pl.Float64)).alias(name))
     joined = joined.with_columns(field_out)
     return joined.drop([*_QUALITY_METRIC_COLUMNS, "_quality_score"]).select(

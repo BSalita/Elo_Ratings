@@ -252,6 +252,14 @@ _ACBL: List[Section] = [
          "It never changes anyone else's rating or rank. Its rank, in parentheses, is the place it would hold "
          "in the list; when it falls below the list, the line above the table gives its approximate place "
          "among all rated players. Like everyone's, its displayed Elo uses the event type's fixed scale."),
+        ("field-skills", "What are Bid_DD_Pct, Declarer_vs_Field, Defense_vs_Field and Lead_Cost_vs_Field?",
+         "Skills measured against the other tables that played the same board in the same session, so a hard deal "
+         "costs everyone alike. **Bid_DD_Pct**: each contract scored at double-dummy tricks and matchpointed against "
+         "the other tables' contracts (50 = the field's level; card play and leads do not count). "
+         "**Declarer_vs_Field**: tricks taken as declarer above double dummy, minus the other declarers on the board. "
+         "**Defense_vs_Field**: the same with the sign reversed, credited to both defenders. **Lead_Cost_vs_Field**: "
+         "the opening lead's double-dummy cost minus the other tables' (lower is better; club only). Each _HW column "
+         "is the 95% half-width; figures appear from 30 boards. Tick **Bidding and play vs the field** to show them."),
         ("psych-and-wrong-bids", "Why are there no psych-bid or off-system figures here, as on Brill?",
          "ACBL results record the final contract but not the auction, so there is no way to see which calls "
          "were made. The Brill app has those figures because Brill publishes every auction."),
@@ -293,6 +301,15 @@ _FFBRIDGE: List[Section] = [
          "better. And the displayed scale is now fixed (1500 + 400 × (rating − mean) / SD over players with 5+ "
          "sessions) instead of recomputed at every build. The scale is rechecked quarterly. The recalculation "
          "moved everyone once."),
+        ("field-skills", "What are Bid_DD_Pct, Declarer_vs_Field, Defense_vs_Field and Lead_Cost_vs_Field?",
+         "Skills measured against the other tables that played the same board in the same session, so a hard deal "
+         "costs everyone alike. **Bid_DD_Pct**: each contract scored at double-dummy tricks and matchpointed against "
+         "the other tables' contracts (50 = the field's level; card play and leads do not count). "
+         "**Declarer_vs_Field**: tricks taken as declarer above double dummy, minus the other declarers on the board. "
+         "**Defense_vs_Field**: the same with the sign reversed, credited to both defenders. **Lead_Cost_vs_Field**: "
+         "the opening lead's double-dummy cost minus the other tables' (lower is better). Each _HW column is the 95% "
+         "half-width; figures appear from 30 boards. Bid_DD_Pct is not available for the newest sessions until the "
+         "club results they need are refreshed."),
         ("replay-robots", "What is Morty AI (replay)?",
          "A robot that did not play these games, shown as if it had. Tick it under **Replay robots** (it is off by "
          "default); it appears on the scratch **Players** list as a tinted row. Morty AI, our robot, bid one "

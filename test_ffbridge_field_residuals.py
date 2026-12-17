@@ -41,3 +41,39 @@ def test_pair_field_residuals():
     r = {row["pair_id"]: row for row in s.iter_rows(named=True)}
     assert r["A"]["decl_vs_field"] == pytest.approx(1.0)
     assert r["X"]["def_vs_field"] == pytest.approx(-1.0) and r["X"]["lead_vs_field"] == pytest.approx(-1.0)
+
+
+def club_results(tmp_path, scores):
+    """Club board-results rows for boards(): table t of every board declares N with the given DD score."""
+    rows = []
+    for b in range(1, 31):
+        for t, (ns, ew, score, decl) in enumerate(scores):
+            rows.append({"session_id": "s1", "Board": b, "Player_ID_N": f"{ns}1", "Player_ID_E": f"{ew}1",
+                         "Declarer_Direction": decl, "DD_Score_Declarer": score})
+    path = tmp_path / "club.parquet"
+    pl.DataFrame(rows).write_parquet(path)
+    return path
+
+
+def test_dd_scores_join_signs_and_pass(tmp_path):
+    path = club_results(tmp_path, [("A", "X", 420, "N"), ("B", "Y", 420, "E"), ("C", "Z", 0, "-"), ("D", "W", None, None)])
+    out = q.attach_dd_scores(boards(), path).filter(pl.col("Board") == 1).sort("Pair_ID_NS")
+    assert out[q.DD_SCORE_COLUMN].to_list() == [420, -420, 0, None]
+
+
+def test_dd_scores_without_file():
+    out = q.attach_dd_scores(boards(), None)
+    assert out[q.DD_SCORE_COLUMN].is_null().all()
+
+
+def test_bid_dd_pct(tmp_path):
+    path = club_results(tmp_path, [("A", "X", 420, "N"), ("B", "Y", 170, "N"), ("C", "Z", 170, "N"), ("D", "W", -50, "N")])
+    s = q.build_player_sidecar(q.attach_dd_scores(boards(), path))
+    r = {row["player_id"]: row for row in s.iter_rows(named=True)}
+    assert r["A1"]["bid_dd_pct"] == pytest.approx(1.0)          # beats all 3
+    assert r["B1"]["bid_dd_pct"] == pytest.approx(1.5 / 3)      # beats 1, ties 1
+    assert r["D2"]["bid_dd_pct"] == pytest.approx(0.0)
+    assert r["X1"]["bid_dd_pct"] == pytest.approx(0.0)          # EW of the top NS score
+    assert r["W2"]["bid_dd_pct"] == pytest.approx(1.0)
+    p = q.build_pair_sidecar(q.attach_dd_scores(boards(), path))
+    assert {row["pair_id"]: row["bid_dd_pct"] for row in p.iter_rows(named=True)}["B"] == pytest.approx(0.5)

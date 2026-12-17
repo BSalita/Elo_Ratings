@@ -92,6 +92,11 @@ QUALITY_BOARD_COLUMNS = (
 # only (session fragments do not store it); every quality metric leaves
 # these rows out. Elo ratings from FFBridge percentages are unaffected.
 DEAL_MISMATCH_COLUMN = "Deal_Mismatch"
+# Each table's contract scored at double-dummy tricks, NS view (0 when passed out). Joined into the board parquet
+# from the club board-results file (CLUB_BOARD_RESULTS_FILENAME) when it is present; session fragments do not store
+# it. Feeds the bidding-against-the-field figure (bid_dd_pct). Sessions newer than that file have none.
+DD_SCORE_COLUMN = "DD_Score_NS"
+CLUB_BOARD_RESULTS_FILENAME = "ffbridge_club_board_results_augmented.parquet"
 QUALITY_METRIC_DEFINITIONS = {
     "DD_Tricks_Diff_Avg": {
         "formula": "mean(Tricks - DD_Tricks)",
@@ -1215,6 +1220,31 @@ FIELD_MIN_TABLES = 3
 FIELD_MIN_BOARDS = 30
 
 
+def attach_dd_scores(board_quality: pl.DataFrame, club_results_path: pathlib.Path | None) -> pl.DataFrame:
+    """Add DD_SCORE_COLUMN from the club board-results file (read only), keyed on session, board and the N and E
+    player ids; rows it lacks stay null. Without the file the column is all null."""
+    out = board_quality.drop(DD_SCORE_COLUMN, strict=False)
+    if club_results_path is None or not pathlib.Path(club_results_path).is_file():
+        return out.with_columns(pl.lit(None, dtype=pl.Int32).alias(DD_SCORE_COLUMN))
+    declarer = pl.col("Declarer_Direction")
+    scores = (
+        pl.scan_parquet(club_results_path)
+        .select(
+            pl.col("session_id").cast(pl.String),
+            pl.col("Board").cast(pl.Int32),
+            pl.col("Player_ID_N").cast(pl.String),
+            pl.col("Player_ID_E").cast(pl.String),
+            pl.when(declarer == "-").then(0)
+            .when(declarer.is_in(["N", "S"])).then(pl.col("DD_Score_Declarer"))
+            .when(declarer.is_in(["E", "W"])).then(-pl.col("DD_Score_Declarer"))
+            .otherwise(None).cast(pl.Int32).alias(DD_SCORE_COLUMN),
+        )
+        .unique(["session_id", "Board", "Player_ID_N", "Player_ID_E"], keep="none")
+        .collect()
+    )
+    return out.join(scores, on=["session_id", "Board", "Player_ID_N", "Player_ID_E"], how="left", validate="m:1")
+
+
 def _with_field_residuals(board_quality: pl.DataFrame) -> pl.DataFrame:
     """Add _decl_field_res (DD_Tricks_Diff minus the other tables' declarers on the board) and _lead_field_res
     (DD_Lead_Cost minus the other tables' leads)."""
@@ -1225,14 +1255,24 @@ def _with_field_residuals(board_quality: pl.DataFrame) -> pl.DataFrame:
         n = x.count().over(by)
         return pl.when(x.is_not_null() & (n >= FIELD_MIN_TABLES)).then(x - (x.sum().over(by) - x) / (n - 1))
 
-    return board_quality.with_columns(residual("DD_Tricks_Diff").alias("_decl_field_res"),
-                                      residual("DD_Lead_Cost").alias("_lead_field_res"))
+    out = board_quality.with_columns(residual("DD_Tricks_Diff").alias("_decl_field_res"),
+                                     residual("DD_Lead_Cost").alias("_lead_field_res"))
+    if DD_SCORE_COLUMN not in out.columns:
+        return out.with_columns(pl.lit(None, dtype=pl.Float64).alias("_bid_ns"))
+    # Matchpoint fraction of the NS double-dummy score against the other tables on the board (ties half).
+    dd = pl.col(DD_SCORE_COLUMN).cast(pl.Float64)
+    n = dd.count().over(by)
+    below = (dd.rank("min").over(by) - 1)
+    ties = dd.count().over([*by, DD_SCORE_COLUMN]) - 1
+    return out.with_columns(
+        pl.when(dd.is_not_null() & (n >= FIELD_MIN_TABLES)).then((below + ties / 2) / (n - 1)).alias("_bid_ns"))
 
 
 def _field_aggs(columns: Sequence[str]) -> list[pl.Expr]:
     """Field aggregates for the residual columns the appearances carry (callers without them get none)."""
     out = []
-    for raw, name in (("_decl_res", "decl_vs_field"), ("_def_res", "def_vs_field"), ("_lead_res", "lead_vs_field")):
+    for raw, name in (("_decl_res", "decl_vs_field"), ("_def_res", "def_vs_field"), ("_lead_res", "lead_vs_field"),
+                      ("_bid_res", "bid_dd_pct")):
         if raw not in columns:
             continue
         x = pl.col(raw).cast(pl.Float64)
@@ -1329,6 +1369,7 @@ def build_player_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
                 .then(-pl.col("_decl_field_res")).alias("_def_res"),
                 pl.when(pl.col("Declarer_Direction") == LEAD_DECLARER_FOR_SEAT[seat])
                 .then(pl.col("_lead_field_res")).alias("_lead_res"),
+                (pl.col("_bid_ns") if seat in "NS" else 1.0 - pl.col("_bid_ns")).alias("_bid_res"),
             )
             for seat in SEATS
         ],
@@ -1371,6 +1412,7 @@ def build_pair_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
                 .then(-pl.col("_decl_field_res")).alias("_def_res"),
                 pl.when(pl.col("Pair_Declarer_Direction") == ("EW" if side == "NS" else "NS"))
                 .then(pl.col("_lead_field_res")).alias("_lead_res"),
+                (pl.col("_bid_ns") if side == "NS" else 1.0 - pl.col("_bid_ns")).alias("_bid_res"),
             )
             for pair_column, side in (("Pair_ID_NS", "NS"), ("Pair_ID_EW", "EW"))
         ],
@@ -3867,13 +3909,18 @@ def write_quality_artifacts(
     unmapped_seat_count: int | None = None,
     unsupported_sessions: Sequence[Mapping[str, str]] = (),
     sd_lead_samples: int = 0,
+    club_results_path: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Write sidecars first and metadata last as the atomic completion marker.
+
+    ``club_results_path``: the club board-results file DD_SCORE_COLUMN is joined from (read only); None or missing
+    leaves the column null and bid_dd_pct empty.
 
     ``sd_lead_samples`` (0 = off) is recorded so --if-stale rebuilds when it changes."""
     validate_unique_board_plays(board_quality)
     started = time.perf_counter()
     board_quality = add_session_deal_mismatch(board_quality)
+    board_quality = attach_dd_scores(board_quality, club_results_path)
     deal_mismatch_rows = int(board_quality[DEAL_MISMATCH_COLUMN].sum())
     print(
         f"[quality-builder] deal check: {deal_mismatch_rows} of {board_quality.height} rows "
@@ -3910,6 +3957,8 @@ def write_quality_artifacts(
         "unsupported_session_count": len(unsupported_sessions),
         "unsupported_sessions": [dict(item) for item in unsupported_sessions],
         "sd_lead_samples": sd_lead_samples,
+        "dd_score_rows": int(board_quality[DD_SCORE_COLUMN].is_not_null().sum()),
+        "dd_score_source": str(club_results_path) if club_results_path else None,
         "metric_definitions": QUALITY_METRIC_DEFINITIONS,
         "audit_summary": audit.to_dict()["summary"],
         "files": {

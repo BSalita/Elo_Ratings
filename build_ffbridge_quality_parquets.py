@@ -32,6 +32,7 @@ from ffbridge_quality_pipeline import (
     resolve_output_dir,
     session_dates_frame,
     write_quality_artifacts,
+    CLUB_BOARD_RESULTS_FILENAME,
 )
 
 
@@ -379,6 +380,9 @@ def main(argv: list[str] | None = None) -> int:
             unmapped_seat_count=unmapped,
             unsupported_sessions=[*unsupported, *incomplete_unsupported],
             sd_lead_samples=args.sd_lead_samples,
+            # Bidding against the field: each table's double-dummy contract score, read from the club
+            # board-results file beside the raw source (never written).
+            club_results_path=source_dir.parent / CLUB_BOARD_RESULTS_FILENAME,
         )
         print(
             f"[quality-builder] wrote {metadata_result['board_rows']} board rows, "
