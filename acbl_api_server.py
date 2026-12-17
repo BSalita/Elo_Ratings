@@ -1950,11 +1950,7 @@ def _acbl_field_stats(
     full_key = (str(sidecar), sidecar.stat().st_mtime, rating_type, cache_key)
     cached = _ACBL_FIELD_CACHE.get(full_key)
     if cached is None:
-        con.register("field_sessions", session_ids)
-        try:
-            stats = con.sql(field_skills.sidecar_stats_sql(str(sidecar), "field_sessions")).pl()
-        finally:
-            con.unregister("field_sessions")
+        stats = field_skills.sidecar_stats(sidecar, session_ids.get_column("session_id"))
         status = {"bid": "ok", "decl": "ok", "def": "ok",
                   "lead": "ok" if stats.filter(pl.col("m") == "lead").height else
                   "unavailable: no lead costs (tournament data has none)"}

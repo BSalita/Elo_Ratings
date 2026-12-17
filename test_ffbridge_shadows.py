@@ -2,7 +2,7 @@ import polars as pl
 
 import ffbridge_shadows as sh
 
-RATINGS = {"ffbridge": {"rating": 1216.3, "lo": 1211.9, "hi": 1220.8, "display_scale": [2404.59, 51.92],
+RATINGS = {"ffbridge": {"rating": 1216.3, "lo": 1211.9, "hi": 1220.8,
                         "rated_sessions": 97, "rated_boards": 1696, "rated_first": "2023-12-08",
                         "rated_last": "2026-10-23", "robot_pct": 51.38, "percentile": 68.7,
                         "display": 1716, "display_lo": 1648, "display_hi": 1785}}

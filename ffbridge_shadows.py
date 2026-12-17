@@ -15,6 +15,7 @@ from __future__ import annotations
 import polars as pl
 
 import acbl_shadows
+import ffbridge_display_scale
 from acbl_shadows import SHADOW_ROBOTS, chess_scale, is_shadow, parse_ids, published, title_for  # noqa: F401
 
 CAVEATS = [
@@ -40,7 +41,7 @@ def shadow_rows(result: pl.DataFrame, ratings: dict | None, ids: tuple[str, ...]
     r = ((ratings or {}).get("ffbridge") or {})
     if not ids or r.get("rating") is None:
         return result, []
-    mean2, sd2 = r["display_scale"]
+    mean2, sd2 = ffbridge_display_scale.display_scale("scratch")  # the app's frozen scale
     scores = result.get_column(elo_col).cast(pl.Float64) if elo_col in result.columns else pl.Series([], dtype=pl.Float64)
     rows, infos = [], []
     for pid in ids:

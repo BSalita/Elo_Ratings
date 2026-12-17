@@ -141,6 +141,20 @@ GROUP BY entity_id, m
 """
 
 
+def sidecar_stats(sidecar, session_ids: pl.Series | None) -> pl.DataFrame:
+    """Per entity n / mean / sd from a sidecar over the given sessions (all when None). Polars streaming: the API's
+    DuckDB connection has external file access disabled (SQL lockdown)."""
+    lf = pl.scan_parquet(sidecar)
+    if session_ids is not None:
+        lf = lf.filter(pl.col("session_id").is_in(session_ids.cast(pl.String).implode()))
+    g = lf.group_by("entity_id", "m").agg(pl.col("n").sum(), pl.col("s").sum(), pl.col("ss").sum())
+    return g.select(
+        "entity_id", "m", "n", (pl.col("s") / pl.col("n")).alias("mean"),
+        pl.when(pl.col("n") > 1).then(((pl.col("ss") - pl.col("s") ** 2 / pl.col("n")) / (pl.col("n") - 1)).clip(lower_bound=0).sqrt())
+        .alias("sd"),
+    ).collect(engine="streaming")
+
+
 def sidecar_path(data_root, club_or_tournament: str, rating_type: str):
     return data_root / f"acbl_{club_or_tournament.lower()}_field_skills_{'players' if rating_type == 'Players' else 'pairs'}.parquet"
 

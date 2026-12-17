@@ -30,6 +30,7 @@ def main() -> None:
     ap.add_argument("data_dir", type=pathlib.Path)
     ap.add_argument("--temp", default=None, help="DuckDB spill folder (keep it off C:)")
     ap.add_argument("--memory-gb", type=int, default=120)
+    ap.add_argument("--skip-existing", action="store_true", help="keep sidecars that are already written")
     a = ap.parse_args()
     for venue in ("club", "tournament"):
         src = a.data_dir / f"acbl_{venue}_elo_ratings.parquet"
@@ -37,13 +38,16 @@ def main() -> None:
                                      **({"temp_directory": a.temp} if a.temp else {})})
         names = {r[0] for r in con.sql(f"DESCRIBE SELECT * FROM read_parquet('{src.as_posix()}')").fetchall()}
         cols = [c for c in COLS if c in names]
-        con.sql(f"CREATE VIEW self AS SELECT {', '.join(cols)} FROM read_parquet('{src.as_posix()}')")
+        con.execute(f"CREATE VIEW self AS SELECT {', '.join(cols)} FROM read_parquet('{src.as_posix()}')")
         for rating_type in ("Players", "Pairs"):
             t = time.perf_counter()
             out = field_skills.sidecar_path(a.data_dir, venue, rating_type)
+            if a.skip_existing and out.exists():
+                print(f"{venue} {rating_type}: kept {out.name}", flush=True)
+                continue
             sql = field_skills.acbl_field_sql(rating_type, "DD_Lead_Cost" in cols, by_session=True)
-            con.sql(f"COPY ({sql}) TO '{out.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD)")
-            rows = con.sql(f"SELECT COUNT(*) FROM read_parquet('{out.as_posix()}')").fetchone()[0]
+            con.execute(f"COPY ({sql}) TO '{out.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+            rows = con.execute(f"SELECT COUNT(*) FROM read_parquet('{out.as_posix()}')").fetchall()[0][0]
             print(f"{venue} {rating_type}: {rows:,} rows, {out.stat().st_size / 1e6:.0f} MB, "
                   f"{time.perf_counter() - t:.0f}s", flush=True)
         con.close()
