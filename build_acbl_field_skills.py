@@ -7,6 +7,10 @@ without a pass over the board table at request time (a club pass needs more memo
 Run where the Elo files are built (it needs tens of GB of memory for club), after acbl_elo_ratings_create.py:
 
   python build_acbl_field_skills.py <dir with acbl_{club,tournament}_elo_ratings.parquet> [--temp D:/duckdb-tmp]
+      [--if-stale] [--dry-run]
+
+--if-stale rebuilds a sidecar only when it is missing or older than its event type's Elo file (elo/u.bat uses it, so
+an Elo refresh never ships sidecars from the previous ratings); --dry-run reports what would be built.
 """
 from __future__ import annotations
 
@@ -31,20 +35,29 @@ def main() -> None:
     ap.add_argument("--temp", default=None, help="DuckDB spill folder (keep it off C:)")
     ap.add_argument("--memory-gb", type=int, default=120)
     ap.add_argument("--skip-existing", action="store_true", help="keep sidecars that are already written")
+    ap.add_argument("--if-stale", action="store_true", help="rebuild only sidecars missing or older than the Elo file")
+    ap.add_argument("--dry-run", action="store_true", help="report what would be built; write nothing")
     a = ap.parse_args()
     for venue in ("club", "tournament"):
         src = a.data_dir / f"acbl_{venue}_elo_ratings.parquet"
+        if not src.exists():
+            raise SystemExit(f"missing {src}")
+        outs = {rt: field_skills.sidecar_path(a.data_dir, venue, rt) for rt in ("Players", "Pairs")}
+        todo = [rt for rt, out in outs.items()
+                if not (a.if_stale and out.exists() and out.stat().st_mtime >= src.stat().st_mtime)
+                and not (a.skip_existing and out.exists())]
+        for rt in outs:
+            print(f"{venue} {rt}: {'build' if rt in todo else 'up to date'} {outs[rt].name}", flush=True)
+        if a.dry_run or not todo:
+            continue
         con = duckdb.connect(config={"memory_limit": f"{a.memory_gb}GB", "preserve_insertion_order": False,
                                      **({"temp_directory": a.temp} if a.temp else {})})
         names = {r[0] for r in con.sql(f"DESCRIBE SELECT * FROM read_parquet('{src.as_posix()}')").fetchall()}
         cols = [c for c in COLS if c in names]
         con.execute(f"CREATE VIEW self AS SELECT {', '.join(cols)} FROM read_parquet('{src.as_posix()}')")
-        for rating_type in ("Players", "Pairs"):
+        for rating_type in todo:
             t = time.perf_counter()
-            out = field_skills.sidecar_path(a.data_dir, venue, rating_type)
-            if a.skip_existing and out.exists():
-                print(f"{venue} {rating_type}: kept {out.name}", flush=True)
-                continue
+            out = outs[rating_type]
             sql = field_skills.acbl_field_sql(rating_type, "DD_Lead_Cost" in cols, by_session=True)
             con.execute(f"COPY ({sql}) TO '{out.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD)")
             rows = con.execute(f"SELECT COUNT(*) FROM read_parquet('{out.as_posix()}')").fetchall()[0][0]
