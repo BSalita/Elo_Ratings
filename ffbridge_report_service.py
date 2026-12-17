@@ -79,6 +79,11 @@ _QUALITY_METRIC_COLUMNS = (
     "leads_scored",
     "sd_lead_cost_avg",
 )
+_FIELD_OUTPUT_COLUMNS = (
+    "Declarer_vs_Field", "Declarer_vs_Field_HW",
+    "Defense_vs_Field", "Defense_vs_Field_HW",
+    "Lead_Cost_vs_Field", "Lead_Cost_vs_Field_HW",
+)
 _QUALITY_OUTPUT_COLUMNS = (
     "Quality_Rank",
     "Par_Suit_Rate_Pct",
@@ -137,6 +142,7 @@ LEADERBOARD_SORT_COLUMNS = (
     "Partner_Effect",
     "Clone_Status",
     *_QUALITY_OUTPUT_COLUMNS,
+    *_FIELD_OUTPUT_COLUMNS,
 )
 _DEFAULT_ELO_SORTS = frozenset({
     "Rank",
@@ -887,9 +893,19 @@ def _attach_quality_sidecar(
         pl.col("leads_scored").cast(pl.Int32, strict=False).alias("Leads_Scored"),
         pl.col("sd_lead_cost_avg").round(2).alias("SD_Lead_Cost_Avg"),
     )
+    # Against the field (optional: quality caches built before 2026-12-17 lack them).
+    field_out = []
+    for raw, col in (("decl_vs_field", "Declarer_vs_Field"), ("def_vs_field", "Defense_vs_Field"),
+                     ("lead_vs_field", "Lead_Cost_vs_Field")):
+        for suffix in ("", "_hw"):
+            name = f"{col}{'_HW' if suffix else ''}"
+            field_out.append((pl.col(raw + suffix).round(3) if raw + suffix in joined.columns
+                              else pl.lit(None, dtype=pl.Float64)).alias(name))
+    joined = joined.with_columns(field_out)
     return joined.drop([*_QUALITY_METRIC_COLUMNS, "_quality_score"]).select(
         *leaderboard.columns,
         *_QUALITY_OUTPUT_COLUMNS,
+        *_FIELD_OUTPUT_COLUMNS,
     )
 
 

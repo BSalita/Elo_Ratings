@@ -1209,10 +1209,44 @@ def _rank_desc(column: str, alias: str) -> pl.Expr:
     return pl.col(column).rank(method="min", descending=True).cast(pl.Int32).alias(alias)
 
 
+# Against the field (Brill Elo parity, 2026-12-17): each table's figure minus the mean of the other tables on the
+# same board of the session, from FIELD_MIN_TABLES tables; an entity's figure from FIELD_MIN_BOARDS boards.
+FIELD_MIN_TABLES = 3
+FIELD_MIN_BOARDS = 30
+
+
+def _with_field_residuals(board_quality: pl.DataFrame) -> pl.DataFrame:
+    """Add _decl_field_res (DD_Tricks_Diff minus the other tables' declarers on the board) and _lead_field_res
+    (DD_Lead_Cost minus the other tables' leads)."""
+    by = ["session_id", "Board"]
+
+    def residual(column: str) -> pl.Expr:
+        x = pl.col(column).cast(pl.Float64)
+        n = x.count().over(by)
+        return pl.when(x.is_not_null() & (n >= FIELD_MIN_TABLES)).then(x - (x.sum().over(by) - x) / (n - 1))
+
+    return board_quality.with_columns(residual("DD_Tricks_Diff").alias("_decl_field_res"),
+                                      residual("DD_Lead_Cost").alias("_lead_field_res"))
+
+
+def _field_aggs(columns: Sequence[str]) -> list[pl.Expr]:
+    """Field aggregates for the residual columns the appearances carry (callers without them get none)."""
+    out = []
+    for raw, name in (("_decl_res", "decl_vs_field"), ("_def_res", "def_vs_field"), ("_lead_res", "lead_vs_field")):
+        if raw not in columns:
+            continue
+        x = pl.col(raw).cast(pl.Float64)
+        n = x.count()
+        out.append(pl.when(n >= FIELD_MIN_BOARDS).then(x.mean()).alias(name))
+        out.append(pl.when(n >= FIELD_MIN_BOARDS).then(1.96 * x.std() / n.sqrt()).alias(f"{name}_hw"))
+    return out
+
+
 def _quality_aggregates(frame: pl.DataFrame, id_column: str) -> pl.DataFrame:
     return (
         frame.group_by(id_column)
         .agg(
+            *_field_aggs(frame.columns),
             pl.len().cast(pl.UInt32).alias("Board_Rows"),
             pl.col("session_id").n_unique().cast(pl.UInt32).alias("Sessions"),
             pl.col("_par_suit_hit").cast(pl.Float64).mean().alias("par_suit_rate"),
@@ -1263,7 +1297,7 @@ def _lead_exprs(on_lead: pl.Expr) -> list[pl.Expr]:
 
 def build_player_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
     """Per-player quality metrics; Deal_Mismatch rows count for nothing."""
-    board_quality = _without_deal_mismatch(board_quality)
+    board_quality = _with_field_residuals(_without_deal_mismatch(board_quality))
     appearances = pl.concat(
         [
             board_quality.select(
@@ -1290,6 +1324,11 @@ def build_player_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
                 *_lead_exprs(
                     pl.col("Declarer_Direction") == LEAD_DECLARER_FOR_SEAT[seat]
                 ),
+                pl.when(pl.col("Declarer_Direction") == seat).then(pl.col("_decl_field_res")).alias("_decl_res"),
+                pl.when(pl.col("Pair_Declarer_Direction") == ("EW" if seat in "NS" else "NS"))
+                .then(-pl.col("_decl_field_res")).alias("_def_res"),
+                pl.when(pl.col("Declarer_Direction") == LEAD_DECLARER_FOR_SEAT[seat])
+                .then(pl.col("_lead_field_res")).alias("_lead_res"),
             )
             for seat in SEATS
         ],
@@ -1300,7 +1339,7 @@ def build_player_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
 
 def build_pair_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
     """Per-pair quality metrics; Deal_Mismatch rows count for nothing."""
-    board_quality = _without_deal_mismatch(board_quality)
+    board_quality = _with_field_residuals(_without_deal_mismatch(board_quality))
     appearances = pl.concat(
         [
             board_quality.select(
@@ -1327,6 +1366,11 @@ def build_pair_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
                 *_lead_exprs(
                     pl.col("Pair_Declarer_Direction") == ("EW" if side == "NS" else "NS")
                 ),
+                pl.when(pl.col("Pair_Declarer_Direction") == side).then(pl.col("_decl_field_res")).alias("_decl_res"),
+                pl.when(pl.col("Pair_Declarer_Direction") == ("EW" if side == "NS" else "NS"))
+                .then(-pl.col("_decl_field_res")).alias("_def_res"),
+                pl.when(pl.col("Pair_Declarer_Direction") == ("EW" if side == "NS" else "NS"))
+                .then(pl.col("_lead_field_res")).alias("_lead_res"),
             )
             for pair_column, side in (("Pair_ID_NS", "NS"), ("Pair_ID_EW", "EW"))
         ],
