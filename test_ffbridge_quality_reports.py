@@ -428,6 +428,34 @@ def test_identical_reports_are_singleflight_cached(monkeypatch) -> None:
     assert results == [{"top_n": 10}] * 6
 
 
+def test_leaderboard_is_singleflight_and_follows_replay_ratings(monkeypatch, tmp_path) -> None:
+    """The leaderboard keeps its single-flight cache, and a new replay ratings.json invalidates it."""
+    assert hasattr(reports.run_leaderboard_report, "__wrapped__")
+    assert not hasattr(reports._shadow_ratings, "__wrapped__")
+    monkeypatch.setattr(reports, "resolve_elo_cache_key", lambda *_args: None)
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path))
+    monkeypatch.delenv("SHADOW_ROBOTS_DIR", raising=False)
+    ratings = tmp_path / "shadow_robots" / "ratings.json"
+    ratings.parent.mkdir()
+    ratings.write_text(json.dumps({"ffbridge": {"rating": 1}}), encoding="utf-8")
+    calls = 0
+
+    @reports._serialized_latest_report
+    def report(*, top_n=10, api_key=None, fetch_iv=True):
+        nonlocal calls
+        calls += 1
+        return reports._shadow_ratings()["ffbridge"]["rating"]
+
+    assert report(top_n=10) == 1
+    assert report(top_n=10) == 1
+    assert calls == 1
+    ratings.write_text(json.dumps({"ffbridge": {"rating": 2}}), encoding="utf-8")
+    stamp = ratings.stat().st_mtime + 5
+    os.utime(ratings, (stamp, stamp))
+    assert report(top_n=10) == 2
+    assert calls == 2
+
+
 def test_tricks_dd_sort_outranks_elo_and_keeps_nulls_last() -> None:
     table = pl.DataFrame(
         {

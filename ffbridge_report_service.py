@@ -1571,6 +1571,7 @@ def _serialized_latest_report(function):
                 QUALITY_PLAYERS_PATH,
                 QUALITY_PAIRS_PATH,
                 QUALITY_METADATA_PATH,
+                _shadow_ratings_path(),
             )
         )
         source_signature = tuple(
@@ -1594,12 +1595,20 @@ def _serialized_latest_report(function):
     return wrapped
 
 
-@_serialized_latest_report
+def _shadow_root() -> pathlib.Path:
+    return pathlib.Path(os.environ.get("DATA_ROOT") or (pathlib.Path(__file__).resolve().parent / "data"))
+
+
+def _shadow_ratings_path() -> pathlib.Path:
+    """The replay robots' ratings.json, part of the leaderboard's cache key so a replay-only update shows at once."""
+    return ffbridge_shadows.acbl_shadows.data_dir(_shadow_root()) / "ratings.json"
+
+
 def _shadow_ratings() -> Optional[dict]:
-    root = pathlib.Path(os.environ.get("DATA_ROOT") or (pathlib.Path(__file__).resolve().parent / "data"))
-    return ffbridge_shadows.load_ratings(root)
+    return ffbridge_shadows.load_ratings(_shadow_root())
 
 
+@_serialized_latest_report
 def run_leaderboard_report(
     *,
     rating: str = "Players",
