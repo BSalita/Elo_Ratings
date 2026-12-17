@@ -36,3 +36,11 @@ def test_no_rating_no_rows():
     real = board([1700])
     out, infos = sh.shadow_rows(real, {"ffbridge": {"rating": None}}, ("S:MortyAI",), 250, "Player_Elo", None, 0)
     assert infos == [] and out.equals(real)
+
+
+def test_range_shrunk_like_the_score():
+    real = board([1700])
+    _, infos = sh.shadow_rows(real, RATINGS, ("S:MortyAI",), 250, "Player_Elo", 1525.0, 50)
+    i = infos[0]
+    assert i["score_lo"] <= i["score"] <= i["score_hi"]
+    assert i["score"] < sh.chess_scale(2 * 1216.3, 2404.59, 51.92)  # pulled toward the anchor

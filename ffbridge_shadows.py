@@ -53,8 +53,10 @@ def shadow_rows(result: pl.DataFrame, ratings: dict | None, ids: tuple[str, ...]
         better = int((scores > score).sum())
         below = result.height >= top_n and better >= result.height
         rank = top_n + 1 if below else better + 1
+        def shown_published(v: float) -> int:  # the range on the same (shrunk) footing as the score
+            return int(round(published(float(chess_scale(2 * v, mean2, sd2)), n, prior_anchor, prior_sessions)))
         info = {"player_id": pid, "name": meta["name"], "score": score,
-                "score_lo": chess_scale(2 * float(r["lo"]), mean2, sd2), "score_hi": chess_scale(2 * float(r["hi"]), mean2, sd2),
+                "score_lo": shown_published(float(r["lo"])), "score_hi": shown_published(float(r["hi"])),
                 "title": title_for(score), "as_if_rank": rank, "below_list": below, "percentile": r.get("percentile"),
                 "sessions": n, "boards": r["rated_boards"], "first": r["rated_first"], "last": r["rated_last"],
                 "robot_pct": r["robot_pct"], "coverage": coverage_label(r)}
