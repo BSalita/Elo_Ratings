@@ -125,6 +125,14 @@ def leaderboard_report(
             "(peer z-scores; see foresight.metric_definitions in the response)."
         ),
     ),
+    replays: str = Query(
+        "",
+        description=(
+            "Replay robots to place on the scratch Players leaderboard: comma-separated short names (MortyAI). "
+            "Morty AI did not play: its calls were replayed on a sample of real simultaneous sessions and it is "
+            "rated against the real players' ratings, held fixed. Real rows unchanged. Empty: none."
+        ),
+    ),
 ) -> dict:
     """Return filtered Elo rows with role-aware bridge-quality metrics."""
     tournament_filters = [
@@ -165,6 +173,7 @@ def leaderboard_report(
         sort_by=sort_by,
         sort_descending=sort_descending,
         foresight=foresight,
+        replays=replays,
     )
 
 

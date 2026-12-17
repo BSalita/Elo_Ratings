@@ -96,6 +96,7 @@ from elo_filter_common import (
 from elo_session_common import summarize_acbl_sessions
 from streamlit_scroll import scroll_to_here
 import acbl_shadows
+from replay_ui import REPLAY_RANK_COMPARATOR_JS, REPLAY_RANK_FORMATTER_JS, REPLAY_ROW_STYLE_JS
 
 logger = logging.getLogger(__name__)
 
@@ -1085,39 +1086,6 @@ REPLAY_TOOLTIP = (
     "it would have placed."
 )
 
-# Replay robot rows: tinted and italic.
-_REPLAY_ROW_STYLE_JS = """
-function(params) {
-    if (params.data && typeof params.data.Player_ID === 'string' && params.data.Player_ID.startsWith('S:')) {
-        return {'background-color': '#e8f1fb', 'font-style': 'italic'};
-    }
-    return null;
-}
-"""
-
-# A replay robot's rank is its as-if place, in parentheses so it doesn't read as a real rank.
-_REPLAY_RANK_FORMATTER_JS = """
-function(params) {
-    if (params.value === null || params.value === undefined || params.value === '') return '';
-    const replay = params.data && typeof params.data.Player_ID === 'string' && params.data.Player_ID.startsWith('S:');
-    return replay ? '(' + params.value + ')' : String(params.value);
-}
-"""
-
-# Rank sort: a replay robot's as-if rank r sits just above the real player ranked r. Missing ranks last.
-_REPLAY_RANK_COMPARATOR_JS = """
-function(valueA, valueB, nodeA, nodeB, isDescending) {
-    const replay = (n) => !!(n && n.data && typeof n.data.Player_ID === 'string' && n.data.Player_ID.startsWith('S:'));
-    const num = (v) => (v === null || v === undefined || v === '') ? NaN : Number(v);
-    let a = num(valueA), b = num(valueB);
-    if (Number.isNaN(a) && Number.isNaN(b)) return 0;
-    if (Number.isNaN(a)) return isDescending ? -1 : 1;
-    if (Number.isNaN(b)) return isDescending ? 1 : -1;
-    a -= replay(nodeA) ? 0.5 : 0;
-    b -= replay(nodeB) ? 0.5 : 0;
-    return a - b;
-}
-"""
 
 
 
@@ -1505,8 +1473,8 @@ def _acbl_report_panel() -> None:
                         gb.configure_column(
                             rank_col,
                             type=['numericColumn', 'numberColumnFilter'],
-                            comparator=JsCode(_REPLAY_RANK_COMPARATOR_JS),
-                            valueFormatter=JsCode(_REPLAY_RANK_FORMATTER_JS),
+                            comparator=JsCode(REPLAY_RANK_COMPARATOR_JS),
+                            valueFormatter=JsCode(REPLAY_RANK_FORMATTER_JS),
                         )
                 if "Player_Name" in display_df.columns:
                     gb.configure_column("Player_Name", tooltipValueGetter=JsCode(
@@ -1516,7 +1484,7 @@ def _acbl_report_panel() -> None:
             # Skip URL cell renderers on the main leaderboard (detail grids still link).
             gb.configure_side_bar()
             gridOptions = gb.build()
-            gridOptions['getRowStyle'] = JsCode(_REPLAY_ROW_STYLE_JS)
+            gridOptions['getRowStyle'] = JsCode(REPLAY_ROW_STYLE_JS)
             gridOptions['tooltipShowDelay'] = 300
 
             gridOptions['rowHeight'] = LEADERBOARD_ROW_HEIGHT

@@ -119,6 +119,8 @@ from elo_filter_common import filter_ffbridge_leaderboard
 import elo_ffbridge_classic as classic_api
 import elo_ffbridge_lancelot as lancelot_api
 import ffbridge_display_scale
+import ffbridge_shadows
+from replay_ui import REPLAY_RANK_COMPARATOR_JS, REPLAY_RANK_FORMATTER_JS, REPLAY_ROW_STYLE_JS
 
 # Headless report core exposed through the Elo API and MortyBridgeMCP: persisted-parquet cache
 # resolution, date ranges, percentage filter, and the leaderboard SQL live in
@@ -608,7 +610,18 @@ def build_selectable_aggrid(
     if render_links:
         for col in _url_columns(display_df):
             gb.configure_column(col, cellRenderer=_URL_CELL_RENDERER, minWidth=240, width=360)
+    has_replay = "Player_ID" in display_df.columns and display_df["Player_ID"].astype(str).str.startswith("S:").any()
+    if has_replay and "Rank" in display_df.columns:
+        gb.configure_column("Rank", type=['numericColumn', 'numberColumnFilter'],
+                            comparator=JsCode(REPLAY_RANK_COMPARATOR_JS), valueFormatter=JsCode(REPLAY_RANK_FORMATTER_JS))
+    if has_replay and "Player_Name" in display_df.columns:
+        gb.configure_column("Player_Name", tooltipValueGetter=JsCode(
+            "function(p){ return (p.data && typeof p.data.Player_ID === 'string' && "
+            "p.data.Player_ID.startsWith('S:')) ? " + json.dumps(REPLAY_TOOLTIP) + " : null; }"))
     grid_options = gb.build()
+    if has_replay:
+        grid_options['getRowStyle'] = JsCode(REPLAY_ROW_STYLE_JS)
+        grid_options['tooltipShowDelay'] = 300
     # Row click starts the session-summary rerun. Show the wait cursor until
     # that rerun paints the summary grids.
     grid_options['onRowClicked'] = _ranking_row_click_jscode()
@@ -2451,7 +2464,72 @@ FFBRIDGE_URL_PARAMS = {
         "parser": coerce_int(0, 1000),
         "default": 50,
     },
+    # Replay robots placed on the scratch Players leaderboard: comma-separated short names (MortyAI); none by default.
+    "replays": {
+        "session_key": "ffbridge_replays",
+        "parser": str,
+        "default": "",
+    },
 }
+
+# What a replay robot is, for the sidebar list and the tinted rows.
+REPLAY_TOOLTIP = (
+    "Robots that didn't play these sessions. Morty AI, our robot, bid one partnership's hands on every board of a "
+    "sample of real simultaneous sessions (robots bid the other hands, since FFBridge records no auctions), its "
+    "contracts were scored with average card play against every real table, and it is rated against the real "
+    "players' ratings, which never change. Scratch only. Its rank, in parentheses, shows where it would have placed."
+)
+
+
+def _shadow_ratings() -> dict | None:
+    root = pathlib.Path(os.environ.get("DATA_ROOT") or (pathlib.Path(__file__).resolve().parent / "data"))
+    return ffbridge_shadows.load_ratings(root)
+
+
+def _replay_robot_list() -> None:
+    """The checkable list of replay robots (none ticked by default); ffbridge_replays (URL "replays") holds the
+    ticked short names."""
+    if "_ffbridge_replays_seeded" not in st.session_state:
+        wanted = ffbridge_shadows.parse_ids(st.session_state.get("ffbridge_replays", ""))
+        for pid, meta in ffbridge_shadows.SHADOW_ROBOTS.items():
+            st.session_state[f"ffbridge_replay_{meta['short']}"] = pid in wanted
+        st.session_state._ffbridge_replays_seeded = True
+    st.markdown("**Replay robots**", help=REPLAY_TOOLTIP)
+    picked = []
+    for pid, meta in ffbridge_shadows.SHADOW_ROBOTS.items():
+        if st.checkbox(meta["name"], key=f"ffbridge_replay_{meta['short']}",
+                       help=f"{REPLAY_TOOLTIP}\n\nShown on the scratch Players leaderboard."):
+            picked.append(meta["short"])
+    st.session_state.ffbridge_replays = ",".join(picked)
+
+
+def _replay_robot_line(info: dict, top_n: int) -> str:
+    place = (f"below the top {top_n} (about the {info['percentile']:g}th percentile of rated players)"
+             if info["below_list"] else f"as if ranked {info['as_if_rank']}")
+    return (f"**{info['name']}**: Elo **{info['score']}** ({info['score_lo']} to {info['score_hi']}, 95%), "
+            f"{info['title']}, {place}. Rated on {info['sessions']:,} simultaneous sessions ({info['boards']:,} boards, "
+            f"{info['first']} to {info['last']}), a sample; it scored {info['robot_pct']:.1f}%.")
+
+
+def _place_replay_robots(top_players: pl.DataFrame, *, top_n: int, use_handicap: bool, identity_search: bool,
+                         prior_anchor: float | None, prior_sessions: int) -> tuple[pl.DataFrame, list[dict]]:
+    ids = ffbridge_shadows.parse_ids(st.session_state.get("ffbridge_replays", ""))
+    if not ids:
+        return top_players, []
+    ratings = _shadow_ratings()
+    note = ffbridge_shadows.note_for(ids, rating_type="Players", use_handicap=use_handicap,
+                                     identity_search=identity_search, ratings=ratings)
+    if note:
+        st.caption(f"🤖 {note}")
+        return top_players, []
+    out, infos = ffbridge_shadows.shadow_rows(top_players, ratings, ids, top_n, "Player_Elo", prior_anchor, prior_sessions)
+    for info in infos:
+        st.info("🤖 Replay robot (tinted row). " + _replay_robot_line(info, top_n))
+    with st.expander("What a replay robot is"):
+        st.markdown(REPLAY_TOOLTIP)
+        for c in ffbridge_shadows.CAVEATS:
+            st.markdown(f"- {c}")
+    return out, infos
 
 
 
@@ -2595,15 +2673,21 @@ def _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4) -> None:
                     )
                 except ValueError as exc:
                     st.warning(str(exc))
+                top_players, replay_infos = _place_replay_robots(
+                    top_players, top_n=int(top_n), use_handicap=use_handicap,
+                    identity_search=bool(str(name_filter or "").strip() or str(player_number_filter or "").strip()),
+                    prior_anchor=prior_anchor, prior_sessions=int(prior_sessions),
+                )
 
                 if not top_players.is_empty():
                     st.caption("Click a row to view player's tournament history")
                     # Create dynamic key based on filter parameters to reset selection when data changes
+                    replays_key = st.session_state.get("ffbridge_replays", "") or ""
                     dynamic_key = _leaderboard_aggrid_key(
                         "players", rating_type, simultaneous_type,
                         club_filter, top_n, min_games, name_filter,
                         player_number_filter, int(prior_sessions),
-                        date_range_choice, score_type,
+                        date_range_choice, score_type + (f"_replays_{replays_key}" if replays_key else ""),
                     )
                     _load_debug_log(f"leaderboard panel: rendering AgGrid ({top_players.height} rows)")
                     grid_response = build_selectable_aggrid(
@@ -2618,7 +2702,15 @@ def _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4) -> None:
                         player_name = selected_row.get('Player_Name', 'Unknown')
                         player_id = player_ids[0] if player_ids else None
 
-                        if player_ids and not results_df.is_empty():
+                        if player_id and ffbridge_shadows.is_shadow(player_id):
+                            st.markdown(f"#### {player_name}")
+                            st.markdown(REPLAY_TOOLTIP)
+                            for info in replay_infos:
+                                if info["player_id"] == player_id:
+                                    st.markdown(_replay_robot_line(info, int(top_n)))
+                            for c in ffbridge_shadows.CAVEATS:
+                                st.markdown(f"- {c}")
+                        elif player_ids and not results_df.is_empty():
                             scroll_to_here(f"ffbridge:player:{player_id}")
                             st.markdown(f"#### Session History: **{player_name}** ({player_id})")
                             id_match = pl.col('player1_id').cast(pl.Utf8).is_in(player_ids) | pl.col('player2_id').cast(pl.Utf8).is_in(player_ids)
@@ -3155,6 +3247,8 @@ def main():
                 "small-sample outliers. 0 disables shrinkage (headline shows Raw Elo)."
             ),
         )
+
+        _replay_robot_list()
 
         # PDF Export
         generate_pdf = st.button("Export Report to PDF File", width='stretch')

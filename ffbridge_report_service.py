@@ -28,6 +28,7 @@ from elo_filter_common import (
     fuzzy_text_score,
 )
 from clone_elo import compute_clone_ratings, empty_clone_ratings, register_clone_ratings
+import ffbridge_shadows
 from foresight import (
     FORESIGHT_METRIC_DEFINITIONS,
     attach_foresight,
@@ -1563,6 +1564,11 @@ def _serialized_latest_report(function):
 
 
 @_serialized_latest_report
+def _shadow_ratings() -> Optional[dict]:
+    root = pathlib.Path(os.environ.get("DATA_ROOT") or (pathlib.Path(__file__).resolve().parent / "data"))
+    return ffbridge_shadows.load_ratings(root)
+
+
 def run_leaderboard_report(
     *,
     rating: str = "Players",
@@ -1584,8 +1590,12 @@ def run_leaderboard_report(
     api_key: Optional[str] = None,
     fetch_iv: bool = True,
     foresight: bool = False,
+    replays: str = "",
 ) -> Dict[str, Any]:
     """Full pipeline: load parquet -> filter -> aggregate -> leaderboard SQL.
+
+    ``replays`` (comma-separated short names, e.g. MortyAI) places replay robots on the scratch Players list
+    (ffbridge_shadows); real rows are unchanged.
 
     ``foresight`` adds the foresight z-score columns (foresight.py).
 
@@ -1673,9 +1683,29 @@ def run_leaderboard_report(
     table = order_leaderboard(table, sort_by, sort_descending)
     if table.height > top_n:
         table = table.head(top_n)
+    replay_ids = ffbridge_shadows.parse_ids(replays)
+    shadow_ratings = _shadow_ratings() if replay_ids else None
+    replay_note = ffbridge_shadows.note_for(
+        replay_ids, rating_type=rating, use_handicap=use_handicap,
+        identity_search=bool(name_token or number_token), ratings=shadow_ratings,
+    )
+    replay_infos: list = []
+    if replay_ids and replay_note is None and sort_spec is None:
+        table, replay_infos = ffbridge_shadows.shadow_rows(
+            table, shadow_ratings, replay_ids, top_n, "Player_Elo", prior_anchor, prior_sessions,
+        )
+    elif replay_ids and replay_note is None:
+        replay_note = "Replay robots are placed on the Elo ranking only, not on other sorts."
 
     return {
         "rows": table.to_dicts() if not table.is_empty() else [],
+        "replay_robots": {
+            "requested": [ffbridge_shadows.SHADOW_ROBOTS[i]["short"] for i in replay_ids],
+            "applied": bool(replay_infos),
+            "robots": replay_infos,
+            "note": replay_note,
+            "caveats": ffbridge_shadows.CAVEATS if replay_ids else [],
+        },
         "rating": rating,
         "score": score,
         "top_n": top_n,
