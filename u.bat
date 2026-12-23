@@ -76,12 +76,8 @@ set "pub_py=%USERPROFILE%\.venvs\bridge-postmortem\Scripts\python.exe"
 if not exist "%pub_py%" exit /b 1
 if not exist "%ffbridge_hier_source%\metadata.json" exit /b 1
 if not exist "%ffbridge_hier_source%\manifest.parquet" exit /b 1
-if defined DRY (
-    echo DRY RUN: would publish the FFBridge archive to %ffbridge_hier_destination%
-) else (
-    "%pub_py%" "%~dp0publish_ffbridge_hierarchical.py" --source "%ffbridge_hier_source%" --destination "%ffbridge_hier_destination%"
-    if errorlevel 1 exit /b 1
-)
+"%pub_py%" "%~dp0publish_ffbridge_hierarchical.py" --source "%ffbridge_hier_source%" --destination "%ffbridge_hier_destination%" %DRY%
+if errorlevel 1 exit /b 1
 
 if exist "%ffbridge_models_source%\" (
     if not exist "%ffbridge_models_destination%\" mkdir "%ffbridge_models_destination%"
@@ -128,12 +124,8 @@ for %%F in (
     xcopy "%ffbridge_quality_destination%\%%F" "%prod_elo%\ffbridge\quality_cache\" /D /Y %XC%
     if errorlevel 1 exit /b 1
 )
-if defined DRY (
-    echo DRY RUN: would publish the FFBridge archive to %prod_elo%\ffbridge\postmortem_archive_hierarchical
-) else (
-    "%pub_py%" "%~dp0publish_ffbridge_hierarchical.py" --source "%ffbridge_hier_source%" --destination "%prod_elo%\ffbridge\postmortem_archive_hierarchical"
-    if errorlevel 1 exit /b 1
-)
+"%pub_py%" "%~dp0publish_ffbridge_hierarchical.py" --source "%ffbridge_hier_source%" --destination "%prod_elo%\ffbridge\postmortem_archive_hierarchical" %DRY%
+if errorlevel 1 exit /b 1
 if exist "%ffbridge_models_destination%\" (
     if not exist "%prod_elo%\ffbridge\SavedModels\" mkdir "%prod_elo%\ffbridge\SavedModels"
     xcopy "%ffbridge_models_destination%\*" "%prod_elo%\ffbridge\SavedModels\" /D /Y /I %XC%

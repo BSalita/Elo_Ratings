@@ -8,9 +8,27 @@ import polars as pl
 
 import publish_ffbridge_hierarchical as publisher
 
+SEATS = ("N", "E", "S", "W")
+RESULT_COLUMNS = ("Board", "_result_row_id", "Section_Name", "Tricks", "DD_Tricks", *(f"Player_ID_{s}" for s in SEATS), "session_id")
+# The archive on the live site when a new column came: the layout file names Deal_Mismatch, older copies lack it.
+OLD_MAPPING = {
+    **{name: {"table": "results", "storage_column": name, "field": None} for name in RESULT_COLUMNS},
+    "PBN": {"table": "boards", "storage_column": "deal", "field": "PBN"},
+}
+MAPPING = {**OLD_MAPPING, "Deal_Mismatch": {"table": "results", "storage_column": "Deal_Mismatch", "field": None}}
 
-def _row(session_id: str, revision: str, archived_at: str, layout: int = publisher.EXPECTED_LAYOUT_VERSION) -> dict:
+
+def _club(name: str, tables: int = 1) -> list[tuple[str, ...]]:
+    """One lineup (N, E, S, W) per table of a club; the pairs meet each other, so they are one club."""
+    return [(f"{name}n0", f"{name}e{t}", f"{name}s0", f"{name}w{t}") for t in range(tables)]
+
+
+def _row(
+    session_id: str, revision: str, archived_at: str, layout: int = publisher.EXPECTED_LAYOUT_VERSION,
+    lineups: list[tuple[str, ...]] | None = None, columns: tuple[str, ...] = tuple(MAPPING),
+) -> dict:
     relative = f"fragments/year=2026/session_id={session_id}/layout_version={layout}/revision={revision}"
+    lineups = lineups or _club("a")
     return {
         "session_id": session_id,
         "revision": revision,
@@ -19,66 +37,193 @@ def _row(session_id: str, revision: str, archived_at: str, layout: int = publish
         "series_id": None,
         "archived_at": archived_at,
         "board_rows": 1,
-        "result_rows": 1,
+        "result_rows": len(lineups),
         "boards_path": f"{relative}/boards.parquet",
         "results_path": f"{relative}/results.parquet",
+        "_lineups": lineups,
+        "_columns": columns,
     }
 
 
-def _write_archive(root: Path, rows: list[dict]) -> None:
+def _write_archive(root: Path, rows: list[dict], mapping: dict = MAPPING) -> None:
+    manifest = []
     for row in rows:
-        for column in ("boards_path", "results_path"):
-            path = root / row[column]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            pl.DataFrame({"session_id": [row["session_id"]]}).write_parquet(path)
-    pl.DataFrame(rows).write_parquet(root / "manifest.parquet")
-    (root / "metadata.json").write_text(json.dumps({"layout_version": publisher.EXPECTED_LAYOUT_VERSION}), encoding="utf-8")
+        row = dict(row)
+        lineups, columns = row.pop("_lineups"), row.pop("_columns")
+        manifest.append(row)
+        folder = (root / row["results_path"]).parent
+        folder.mkdir(parents=True, exist_ok=True)
+        results = pl.DataFrame(
+            {
+                "session_id": row["session_id"], "Board": 1, "Section_Name": "A", "Tricks": 9, "DD_Tricks": 9, "Deal_Mismatch": False,
+                **{f"Player_ID_{seat}": [lineup[i] for lineup in lineups] for i, seat in enumerate(SEATS)},
+            }
+        ).with_row_index("_result_row_id")
+        results.select(c for c in results.columns if c in columns).write_parquet(root / row["results_path"])
+        pl.DataFrame({"session_id": [row["session_id"]], "Board": [1], "deal": [{"PBN": "N:..."}]}).write_parquet(root / row["boards_path"])
+    pl.DataFrame(manifest, schema_overrides={"series_id": pl.String}).write_parquet(root / "manifest.parquet")
+    (root / "metadata.json").write_text(
+        json.dumps({"layout_version": publisher.EXPECTED_LAYOUT_VERSION, "column_mapping": mapping}), encoding="utf-8"
+    )
 
 
-class PublishKeepsDestinationSessionsTests(unittest.TestCase):
+def _files(root: Path) -> dict[str, bytes]:
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+class PublishTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.source, self.destination = Path(folder.name) / "source", Path(folder.name) / "destination"
+
+    def publish(self, **options):
+        return publisher.publish(self.source, self.destination, workers=1, **options)
+
+    def published(self) -> dict[str, str]:
+        manifest = pl.read_parquet(self.destination / "manifest.parquet")
+        self.assertEqual(manifest["session_id"].n_unique(), manifest.height)
+        return dict(manifest.select("session_id", "revision").rows())
+
+    def open(self, session_id: str, columns: tuple[str, ...] = ("PBN", "Tricks", "Deal_Mismatch")) -> pl.DataFrame:
+        """As the postmortem service opens a game."""
+        return publisher._postmortem_module().normalized_player_report(
+            self.destination, session_id=session_id, player_ids=[], columns=columns, only_player_rows=False
+        )
+
+
+class PublishKeepsDestinationSessionsTests(PublishTests):
     def test_sessions_the_service_added_survive_a_publish(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            source, destination = Path(tmp) / "source", Path(tmp) / "destination"
-            _write_archive(source, [_row("1", "a", "2026-09-30T00:00:00+00:00")])
-            _write_archive(
-                destination,
-                [
-                    _row("1", "old", "2026-09-01T00:00:00+00:00"),
-                    _row("394099", "live", "2026-10-17T00:00:00+00:00"),
-                ],
-            )
+        _write_archive(self.source, [_row("1", "a", "2026-09-30T00:00:00+00:00")])
+        _write_archive(
+            self.destination,
+            [_row("1", "old", "2026-09-01T00:00:00+00:00"), _row("394099", "live", "2026-10-17T00:00:00+00:00")],
+        )
 
-            summary = publisher.publish(source, destination, workers=1)
+        summary = self.publish()
 
-            manifest = pl.read_parquet(destination / "manifest.parquet").sort("session_id")
-            self.assertEqual(manifest.select("session_id", "revision").rows(), [("1", "a"), ("394099", "live")])
-            self.assertEqual(summary["sessions"], 2)
+        self.assertEqual(self.published(), {"1": "a", "394099": "live"})
+        self.assertEqual(summary["sessions"], 2)
+        self.assertEqual(summary["destination_copies_kept"], ["394099"])
 
     def test_destination_row_without_its_fragment_fails(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            source, destination = Path(tmp) / "source", Path(tmp) / "destination"
-            _write_archive(source, [_row("1", "a", "2026-09-30T00:00:00+00:00")])
-            orphan = _row("394099", "live", "2026-10-17T00:00:00+00:00")
-            _write_archive(destination, [orphan])
-            (destination / orphan["results_path"]).unlink()
+        _write_archive(self.source, [_row("1", "a", "2026-09-30T00:00:00+00:00")])
+        orphan = _row("394099", "live", "2026-10-17T00:00:00+00:00")
+        _write_archive(self.destination, [orphan])
+        (self.destination / orphan["results_path"]).unlink()
 
-            with self.assertRaises(FileNotFoundError):
-                publisher.publish(source, destination, workers=1)
+        with self.assertRaises(FileNotFoundError):
+            self.publish()
 
     def test_destination_only_session_on_old_layout_fails(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            source, destination = Path(tmp) / "source", Path(tmp) / "destination"
-            _write_archive(source, [_row("1", "a", "2026-09-30T00:00:00+00:00")])
-            old = _row(
-                "394099",
-                "live",
-                "2026-10-17T00:00:00+00:00",
-                layout=publisher.EXPECTED_LAYOUT_VERSION - 1,
-            )
-            _write_archive(destination, [old])
+        _write_archive(self.source, [_row("1", "a", "2026-09-30T00:00:00+00:00")])
+        old = _row("394099", "live", "2026-10-17T00:00:00+00:00", layout=publisher.EXPECTED_LAYOUT_VERSION - 1)
+        _write_archive(self.destination, [old])
 
-            with self.assertRaisesRegex(ValueError, "394099"):
-                publisher.publish(source, destination, workers=1)
+        with self.assertRaisesRegex(ValueError, "394099"):
+            self.publish()
+
+
+class PublishAfterANewColumnTests(PublishTests):
+    def write(self, columns=tuple(OLD_MAPPING)):
+        _write_archive(self.source, [_row("1", "a", "2026-12-11T00:00:00+00:00")])
+        _write_archive(
+            self.destination,
+            [
+                _row("1", "old", "2026-11-03T00:00:00+00:00", columns=columns),
+                _row("2", "live", "2026-11-12T00:00:00+00:00", columns=columns, lineups=_club("b", 3)),
+            ],
+            mapping=OLD_MAPPING,
+        )
+
+    def test_a_game_only_the_destination_has_still_opens(self):
+        self.write()
+        before = self.open("2", ("PBN", "Tricks", "Player_ID_N"))
+
+        summary = self.publish()
+
+        after = self.open("2", ("PBN", "Tricks", "Player_ID_N", "Deal_Mismatch"))
+        self.assertTrue(after.drop("Deal_Mismatch").equals(before))
+        self.assertEqual(after["Deal_Mismatch"].to_list(), [False] * 3)
+        self.assertEqual(self.open("1").height, 1)
+        self.assertEqual(summary["kept_copies_given_new_columns"], ["2"])
+        archived = pl.read_parquet(self.destination / "manifest.parquet").filter(pl.col("session_id") == "2")["archived_at"][0]
+        self.assertEqual(archived, "2026-11-12T00:00:00+00:00")
+
+        again = self.publish()
+
+        self.assertEqual((again["destination_copies_kept"], again["kept_copies_given_new_columns"]), (["2"], []))
+        self.assertEqual(self.open("2").height, 3)
+
+    def test_a_column_that_cannot_be_computed_stops_the_publish_before_any_change(self):
+        self.write(columns=tuple(name for name in OLD_MAPPING if name != "DD_Tricks"))
+        before = _files(self.destination)
+
+        with self.assertRaisesRegex(ValueError, "session 2 lacks .*DD_Tricks"):
+            self.publish()
+
+        self.assertEqual(_files(self.destination), before)
+
+
+class PublishFullerCopyTests(PublishTests):
+    ours = [*_club("a", 3), *_club("b", 2)]
+
+    def write(self, *copies: list[tuple[str, ...]], source: bool = True):
+        _write_archive(self.source, [_row("1" if source else "9", "ours", "2026-12-11T00:00:00+00:00", lineups=self.ours)])
+        _write_archive(
+            self.destination,
+            [_row("1", f"page{i}", f"2026-12-{20 + i}T00:00:00+00:00", lineups=copy) for i, copy in enumerate(copies)],
+        )
+
+    def test_a_newer_copy_of_one_club_is_replaced(self):
+        self.write(_club("a", 3))
+        summary = self.publish()
+        self.assertEqual(self.published(), {"1": "ours"})
+        self.assertEqual(summary["newer_but_smaller_copies_replaced"], {"1": "3 of 5 rows"})
+        self.assertEqual(self.open("1").height, 5)
+
+    def test_a_newer_copy_with_more_rows_but_without_a_club_is_replaced(self):
+        self.write(_club("a", 7))
+        summary = self.publish()
+        self.assertEqual(self.published(), {"1": "ours"})
+        self.assertEqual(summary["newer_but_smaller_copies_replaced"], {"1": "lacks 1 of 2 clubs"})
+
+    def test_a_newer_copy_that_holds_no_less_stays(self):
+        self.write([*self.ours, *_club("c")])
+        summary = self.publish()
+        self.assertEqual(self.published(), {"1": "page0"})
+        self.assertEqual(summary["newer_but_smaller_copies_replaced"], {})
+
+    def test_of_two_copies_that_only_the_destination_has_the_fuller_stays(self):
+        self.write(self.ours, _club("b", 2), source=False)
+        self.publish()
+        self.assertEqual(self.published(), {"9": "ours", "1": "page0"})
+
+    def test_a_dry_run_lists_the_same_and_changes_nothing(self):
+        self.write(_club("a", 3))
+        before = _files(self.destination)
+        listed = self.publish(dry_run=True)
+        self.assertEqual(_files(self.destination), before)
+        done = self.publish()
+        self.assertTrue(listed.pop("dry_run"))
+        self.assertFalse(done.pop("dry_run"))
+        self.assertEqual(listed, done)
+
+    def test_a_game_saved_while_the_files_are_copied_is_kept(self):
+        self.write(_club("a", 3))
+        copy_all = publisher._copy_all
+
+        def copy_and_save(pairs, workers):
+            copied = copy_all(pairs, workers)
+            if not list(self.destination.glob("fragments/*/session_id=5")):
+                rows = [_row("1", "page0", "2026-12-20T00:00:00+00:00", lineups=_club("a", 3)), _row("5", "new", "2026-12-23T00:00:00+00:00")]
+                _write_archive(self.destination, rows)
+            return copied
+
+        publisher._copy_all = copy_and_save
+        self.addCleanup(setattr, publisher, "_copy_all", copy_all)
+        self.publish()
+        self.assertEqual(self.published(), {"1": "ours", "5": "new"})
 
 
 if __name__ == "__main__":
