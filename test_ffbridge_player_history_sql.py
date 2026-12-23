@@ -197,6 +197,38 @@ class PlayerHistorySqlTests(unittest.TestCase):
         self.assertEqual(payload["row_count"], 2)
         self.assertAlmostEqual(payload["rows"][0]["mean_declarer_pct"], 0.8)
 
+    def test_sql_reads_the_history_tables_only(self) -> None:
+        boards = pl.DataFrame({"session_id": ["280000"], "Declarer": ["246273"], "Declarer_Pct": [0.8]})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / reports.CLUB_BOARD_RESULTS_FILENAME
+            boards.write_parquet(path)
+            other = (Path(tmp) / "other.parquet").as_posix()
+            boards.write_parquet(other)
+            with patch.object(
+                reports,
+                "load_results",
+                return_value=(_history_frame(), {"built_at": "2026-09-08T00:00:00Z"}),
+            ), patch.dict(
+                "os.environ",
+                {"FFBRIDGE_STATS_CLUB_BOARD_RESULTS": str(path)},
+                clear=False,
+            ):
+                # with and without the club tables, which are views of a file
+                for tables in ("self", "self h JOIN club_board_results s ON s.session_id = h.tournament_id"):
+                    for source in (
+                        f"read_parquet('{other}')",
+                        f"'{other}'",
+                        f"read_text('{other}')",
+                        f"glob('{Path(tmp).as_posix()}/*')",
+                    ):
+                        with self.subTest(tables=tables, source=source[:12]), self.assertRaises(ValueError):
+                            reports.run_player_history_sql(
+                                "246273", f"SELECT (SELECT COUNT(*) FROM {source}) AS n FROM {tables}"
+                            )
+                    self.assertGreaterEqual(
+                        reports.run_player_history_sql("246273", f"SELECT COUNT(*) AS n FROM {tables}")["rows"][0]["n"], 1
+                    )
+
     def test_join_rewrites_compass_declarer_and_result_text(self) -> None:
         boards = pl.DataFrame(
             {
