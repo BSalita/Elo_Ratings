@@ -2073,9 +2073,10 @@ def _club_board_results_view_sql(escaped: str, schema_names: set, sql: str) -> s
     return f"SELECT * FROM read_parquet('{escaped}')"
 
 
-def _register_club_board_results(connection: duckdb.DuckDBPyConnection, sql: str) -> None:
+def _register_club_board_results(connection: duckdb.DuckDBPyConnection, sql: str) -> List[str]:
+    """Create the club views when sql names them; the parquet files they read."""
     if not _SQL_TABLE_NAME.search(sql):
-        return
+        return []
     path = resolve_club_board_results_path()
     if path is None:
         raise FileNotFoundError(CLUB_BOARD_RESULTS_TABLE)
@@ -2092,6 +2093,8 @@ def _register_club_board_results(connection: duckdb.DuckDBPyConnection, sql: str
             "CREATE OR REPLACE VIEW recent_club_games AS "
             f"SELECT * FROM read_parquet('{recent_sql}')"
         )
+        return [str(path), str(recent_games)]
+    return [str(path)]
 
 
 def _normalize_history_date(value: Optional[str], *, field: str) -> Optional[str]:
@@ -2352,7 +2355,14 @@ def run_player_history_sql(
     connection = duckdb.connect(config={"threads": DUCKDB_THREADS})
     try:
         connection.register("self", sessions)
-        _register_club_board_results(connection, cleaned)
+        files = _register_club_board_results(connection, cleaned)
+        # The caller's SQL reads these tables only (as acbl_api_server._get_db_connection): table functions
+        # are not statements, so _SQL_FORBIDDEN does not see them. The club views still read their files.
+        if files:
+            quoted = ", ".join("'" + name.replace("'", "''") + "'" for name in files)
+            connection.execute(f"SET allowed_paths=[{quoted}]")
+        connection.execute("SET enable_external_access=false")
+        connection.execute("SET lock_configuration=true")
         try:
             result = connection.sql(cleaned).pl()
         except duckdb.Error as exc:
