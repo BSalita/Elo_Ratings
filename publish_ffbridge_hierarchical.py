@@ -12,7 +12,8 @@ stays when the source lacks the game, or when the copy is newer and holds no
 less than the source's: a copy of one club never hides the source's copy of
 all clubs. Copies that stay first get the columns the source's metadata.json
 names; a copy that can't get them stops the publish before anything changes.
---dry-run lists all this and changes nothing.
+A game that the service saves meanwhile is kept: the list is read again until
+it holds what it should. --dry-run lists all this and changes nothing.
 """
 from __future__ import annotations
 
@@ -36,6 +37,9 @@ from tqdm import tqdm
 EXPECTED_LAYOUT_VERSION = 4
 PATH_COLUMNS = ("boards_path", "results_path")
 CLUB_COLUMNS = ("Section_Name", "Player_ID_N", "Player_ID_E", "Player_ID_S", "Player_ID_W")
+LIST_ATTEMPTS = 5
+# A save of the service that had read the old list writes it back within this time.
+SETTLE_SECONDS = 2.0
 
 
 def _latest(manifest: pl.DataFrame) -> pl.DataFrame:
@@ -127,19 +131,32 @@ def _holds_less(
     return f"lacks {lacking} of {len(clubs)} clubs" if lacking else None
 
 
+def _clubs_only_in(
+    copy: tuple[pathlib.Path, dict[str, Any]],
+    others: list[tuple[pathlib.Path, dict[str, Any]]],
+    mapping: dict[str, Any],
+) -> int:
+    """How many clubs of ``copy`` have no player in ``others``."""
+    players = set().union(*(club for other in others for club in _club_players(*other, mapping)))
+    return sum(1 for club in _club_players(*copy, mapping) if not club & players)
+
+
 def _kept_copies(
     source: pathlib.Path,
     source_latest: pl.DataFrame,
     destination: pathlib.Path,
     mapping: dict[str, Any],
-) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """(the service's copies that stay, {session: why its copy is replaced though newer})."""
+    source_revisions: set[str],
+) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, int]]:
+    """(the service's copies that stay, {session: why its copy is replaced though newer},
+    {session: clubs that only a replaced copy holds})."""
     path = destination / "manifest.parquet"
     if not path.is_file():
-        return [], {}
+        return [], {}, {}
     ours = {row["session_id"]: row for row in source_latest.iter_rows(named=True)}
     kept: dict[str, dict[str, Any]] = {}
     smaller: dict[str, str] = {}
+    replaced: dict[str, list[dict[str, Any]]] = {}
     copies = pl.read_parquet(path).cast(source_latest.schema).sort(["session_id", "archived_at", "revision"])
     for row in copies.iter_rows(named=True):
         session_id = row["session_id"]
@@ -147,6 +164,9 @@ def _kept_copies(
         if own is not None and (
             row["revision"] == own["revision"] or row["archived_at"] <= own["archived_at"]
         ):
+            present = f"layout_version={EXPECTED_LAYOUT_VERSION}" in row["results_path"]
+            if row["revision"] not in source_revisions and present and (destination / row["results_path"]).is_file():
+                replaced.setdefault(session_id, []).append(row)
             continue
         if f"layout_version={EXPECTED_LAYOUT_VERSION}" not in row["results_path"]:
             raise ValueError(
@@ -163,7 +183,13 @@ def _kept_copies(
             kept[session_id] = row
         else:
             smaller[session_id] = why
-    return list(kept.values()), {key: why for key, why in smaller.items() if key not in kept}
+            replaced.setdefault(session_id, []).append(row)
+    hidden = {}
+    for session_id, rows in replaced.items():
+        stays = (destination, kept[session_id]) if session_id in kept else (source, ours[session_id])
+        if clubs := max(_clubs_only_in((destination, row), [stays], mapping) for row in rows):
+            hidden[session_id] = clubs
+    return list(kept.values()), {key: why for key, why in smaller.items() if key not in kept}, hidden
 
 
 def _with_layout_columns(
@@ -212,6 +238,11 @@ def _copy_all(pairs: list[tuple[pathlib.Path, pathlib.Path]], workers: int) -> i
     return copied_bytes
 
 
+def _list_bytes(destination: pathlib.Path) -> bytes | None:
+    path = destination / "manifest.parquet"
+    return path.read_bytes() if path.is_file() else None
+
+
 def publish(source: pathlib.Path, destination: pathlib.Path, workers: int, dry_run: bool = False) -> dict:
     metadata_path = source / "metadata.json"
     manifest_path = source / "manifest.parquet"
@@ -222,14 +253,33 @@ def publish(source: pathlib.Path, destination: pathlib.Path, workers: int, dry_r
             f"expected {EXPECTED_LAYOUT_VERSION}. Run the layout migration first."
         )
     mapping = metadata["column_mapping"]
-    source_latest = _latest(pl.read_parquet(manifest_path))
+    source_list = pl.read_parquet(manifest_path)
+    source_latest = _latest(source_list)
+    source_revisions = set(source_list["revision"].to_list())
     if source_latest.is_empty():
         raise ValueError(f"Empty manifest: {manifest_path}")
     with tempfile.TemporaryDirectory(prefix="publish-ffbridge-") as work_name:
         work = pathlib.Path(work_name)
-        kept, smaller = _kept_copies(source, source_latest, destination, mapping)
-        kept = _with_layout_columns(destination, kept, mapping, work)
+        upgraded: list[dict[str, Any]] = []
 
+        def look() -> tuple[pl.DataFrame, list[dict[str, Any]], dict[str, str], dict[str, int]]:
+            """The list to publish, given what the destination holds now."""
+            kept, smaller, hidden = _kept_copies(source, source_latest, destination, mapping, source_revisions)
+            kept = _with_layout_columns(destination, kept, mapping, work)
+            known = {row["results_path"] for row in upgraded}
+            upgraded.extend(
+                row for row in kept
+                if row["results_path"] not in known and (work / row["results_path"]).is_file()
+            )
+            latest = pl.concat(
+                [
+                    source_latest.filter(~pl.col("session_id").is_in([row["session_id"] for row in kept])),
+                    pl.DataFrame(kept, schema=source_latest.schema),
+                ]
+            ).sort(["Date", "session_id"])
+            return latest, kept, smaller, hidden
+
+        latest, kept, smaller, hidden = look()
         published = source_latest.filter(~pl.col("session_id").is_in([row["session_id"] for row in kept]))
         pairs: list[tuple[pathlib.Path, pathlib.Path]] = []
         missing: list[str] = []
@@ -250,32 +300,36 @@ def publish(source: pathlib.Path, destination: pathlib.Path, workers: int, dry_r
             copied_bytes = sum(s.stat().st_size for s, _ in pending)
         else:
             copied_bytes = _copy_all(pending, workers)
-            # The service may have saved a game while the files were copied: look again.
-            kept, smaller = _kept_copies(source, source_latest, destination, mapping)
-            kept = _with_layout_columns(destination, kept, mapping, work)
-        upgraded = [row for row in kept if (work / row["results_path"]).is_file()]
-        latest = pl.concat(
-            [
-                source_latest.filter(~pl.col("session_id").is_in([row["session_id"] for row in kept])),
-                pl.DataFrame(kept, schema=source_latest.schema),
-            ]
-        ).sort(["Date", "session_id"])
-        if not dry_run:
-            _copy_all([(work / row[c], destination / row[c]) for row in upgraded for c in PATH_COLUMNS], workers)
-            destination.mkdir(parents=True, exist_ok=True)
-            temporary = destination / f".manifest.parquet.{os.getpid()}.tmp"
-            try:
-                latest.write_parquet(temporary, compression="zstd")
-                os.replace(temporary, destination / "manifest.parquet")
-            finally:
-                temporary.unlink(missing_ok=True)
-            _copy(metadata_path, destination / "metadata.json")
+            for _ in range(LIST_ATTEMPTS):
+                # The service may have saved a game since the last look: look again.
+                seen = _list_bytes(destination)
+                latest, kept, now_smaller, now_hidden = look()
+                smaller, hidden = {**smaller, **now_smaller}, {**hidden, **now_hidden}
+                _copy_all([(work / row[c], destination / row[c]) for row in upgraded for c in PATH_COLUMNS], workers)
+                destination.mkdir(parents=True, exist_ok=True)
+                temporary = destination / f".manifest.parquet.{os.getpid()}.tmp"
+                try:
+                    latest.write_parquet(temporary, compression="zstd")
+                    if _list_bytes(destination) != seen:
+                        continue
+                    os.replace(temporary, destination / "manifest.parquet")
+                finally:
+                    temporary.unlink(missing_ok=True)
+                _copy(metadata_path, destination / "metadata.json")
+                time.sleep(SETTLE_SECONDS)
+                latest, kept, *_ = look()
+                stored = pl.read_parquet(destination / "manifest.parquet").cast(source_latest.schema)
+                if _latest(stored).equals(latest):
+                    break
+            else:
+                raise RuntimeError(f"Games were saved in {destination} all the time; run the publish again")
         return {
             "dry_run": dry_run,
             "sessions": latest.height,
             "destination_copies_kept": sorted(row["session_id"] for row in kept),
             "kept_copies_given_new_columns": sorted(row["session_id"] for row in upgraded),
             "newer_but_smaller_copies_replaced": smaller,
+            "clubs_only_in_a_replaced_copy": hidden,
             "fragments_total": len(pairs),
             "fragments_copied": len(pending),
             "gb_copied": round(copied_bytes / 1e9, 2),

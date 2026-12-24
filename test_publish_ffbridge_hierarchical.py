@@ -76,6 +76,8 @@ class PublishTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.source, self.destination = Path(folder.name) / "source", Path(folder.name) / "destination"
+        self.addCleanup(setattr, publisher, "SETTLE_SECONDS", publisher.SETTLE_SECONDS)
+        publisher.SETTLE_SECONDS = 0
 
     def publish(self, **options):
         return publisher.publish(self.source, self.destination, workers=1, **options)
@@ -224,6 +226,78 @@ class PublishFullerCopyTests(PublishTests):
         self.addCleanup(setattr, publisher, "_copy_all", copy_all)
         self.publish()
         self.assertEqual(self.published(), {"1": "ours", "5": "new"})
+
+    def test_a_club_that_only_the_replaced_copy_holds_is_named(self):
+        for archived in ("2026-12-20T00:00:00+00:00", "2026-12-01T00:00:00+00:00"):
+            with self.subTest(archived=archived):
+                self.write(_club("late", 2))
+                _write_archive(self.destination, [_row("1", "page0", archived, lineups=_club("late", 2))])
+                listed = self.publish(dry_run=True)["clubs_only_in_a_replaced_copy"]
+                self.assertEqual((listed, self.publish()["clubs_only_in_a_replaced_copy"]), ({"1": 1}, {"1": 1}))
+                self.assertEqual(self.published(), {"1": "ours"})
+
+    def test_a_replaced_copy_whose_club_we_hold_is_not_named(self):
+        self.write(_club("a", 3))
+        self.assertEqual(self.publish()["clubs_only_in_a_replaced_copy"], {})
+
+
+class PublishWhileTheServiceSavesTests(PublishTests):
+    """The service adds a game to the list with its own code, while the publish runs."""
+
+    def setUp(self):
+        super().setUp()
+        _write_archive(self.source, [_row("1", "ours", "2026-12-11T00:00:00+00:00")])
+        self.old = _row("1", "old", "2026-11-03T00:00:00+00:00", columns=tuple(OLD_MAPPING))
+        self.new = _row("5", "new", "2026-12-23T00:00:00+00:00", columns=tuple(OLD_MAPPING), lineups=_club("b", 2))
+        _write_archive(self.destination, [self.old, self.new], mapping=OLD_MAPPING)
+        _write_archive(self.destination, [self.old], mapping=OLD_MAPPING)  # the files of game 5 are there, its row is not
+
+    def save(self):
+        publisher._postmortem_module().commit_hierarchical_records([self.new], self.destination)
+
+    def replace(self, name, function):
+        self.addCleanup(setattr, publisher, name, getattr(publisher, name))
+        setattr(publisher, name, function)
+
+    def assert_both_open(self):
+        self.assertEqual(set(self.published()), {"1", "5"})
+        self.assertEqual((self.open("1").height, self.open("5").height), (1, 2))
+
+    def test_a_game_saved_after_the_last_look_is_kept(self):
+        look, looks = publisher._kept_copies, []
+
+        def look_and_save(*args):
+            found = look(*args)
+            looks.append(1)
+            if len(looks) == 2:
+                self.save()
+            return found
+
+        self.replace("_kept_copies", look_and_save)
+        self.publish()
+        self.assert_both_open()
+
+    def test_a_save_that_writes_the_old_list_back_is_repaired(self):
+        module, crossed = publisher._postmortem_module(), []
+        old_list = module.read_hierarchical_manifest(self.destination)
+        copy = publisher._copy
+
+        def copy_and_cross(source, destination):
+            size = copy(source, destination)
+            if destination == self.destination / "metadata.json" and not crossed:
+                crossed.append(1)
+                read = module.read_hierarchical_manifest
+                module.read_hierarchical_manifest = lambda _: old_list
+                try:
+                    self.save()
+                finally:
+                    module.read_hierarchical_manifest = read
+            return size
+
+        self.replace("_copy", copy_and_cross)
+        self.publish()
+        self.assertTrue(crossed)
+        self.assert_both_open()
 
 
 if __name__ == "__main__":
