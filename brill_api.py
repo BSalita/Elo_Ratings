@@ -394,8 +394,10 @@ def player_answer(player_text: str, event: str, scoring: str, date_range: str, d
     }
     if not row.height:
         answer["note"] = (
-            f"No leaderboard row: {history.height} events in the selection, fewer than min_games={min_games}."
-            if history.height else "No events in the selection."
+            "No events in the selection." if not history.height
+            else f"No leaderboard row: {history.height} events in the selection, fewer than min_games={min_games}."
+            if history.height < min_games
+            else "No leaderboard row: every board had an off-system call, and exclude_psych leaves them out of the rating."
         )
     return answer
 

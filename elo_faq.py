@@ -162,8 +162,10 @@ _BRILL: List[Section] = [
          "It removes from the Elo ratings the boards with an off-system call: a call far outside the GIB 2/1 card "
          "the Brill robots play (see the question above for the exact list). It is ticked by default. Only the "
          "entrant who made the call is re-rated, from their other boards and against the same field they met, "
-         "so nobody else's rating moves; an event where every board was flagged drops out of that entrant's "
-         "history. The other columns (Avg_Pct, the skill rankings, the off-system figures) still count every "
+         "so nobody else's rating moves; an event where every board was flagged leaves it where it was, and an "
+         "entrant with no other board is not on the list. "
+         "The standings and the history of an event show it as it was played, with every board. "
+         "The other columns (Avg_Pct, the skill rankings, the off-system figures) also count every "
          "board. Untick it to rate every board as played."),
     ]),
     ("Data", [

@@ -119,6 +119,15 @@ class BrillApiTests(unittest.TestCase):
         clean_rows = {r["Player_Name"]: r for r in clean["rows"]}
         self.assertEqual(plain["bob"]["Elo_Raw"], clean_rows["bob"]["Elo_Raw"])
         self.assertNotEqual(plain["ann"]["Elo_Raw"], clean_rows["ann"]["Elo_Raw"])
+        self.assertEqual({name: row["Boards"] for name, row in plain.items()},
+                         {name: row["Boards"] for name, row in clean_rows.items()})
+
+    def test_exclude_psych_shows_the_event_as_played(self) -> None:
+        def standings(exclude: str) -> list:
+            answer = self.get("/brill/event", tournament="t1", exclude_psych=exclude)
+            return [{k: row[k] for k in ("Pct_Rank", "Player_Name", "Boards", "Pct", "IMP", "Score")}
+                    for row in answer["standings"]]
+        self.assertEqual(standings("true"), standings("false"))
 
     def test_ranking_filters_and_columns(self) -> None:
         answer = self.get("/brill/leaderboard", ranking="Off-system calls", min_games=1, player_type="Humans")

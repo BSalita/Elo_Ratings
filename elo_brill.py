@@ -708,10 +708,11 @@ def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor:
     """sessions with each entrant who made an off-system call (Is_OffSys, the "psych bids") re-rated without
     those boards; everyone else's rows are returned unchanged.
 
-    The re-rated entrant keeps the field it met in each event (Field_Elo of the replay over all boards), so the
-    other entrants' ratings, robots included, do not move: only the entrant's own score leaves the flagged boards
-    out. An event whose boards were all flagged drops out of that entrant's history. Pct_Rank, IMP_Rank and
-    Field_Size still describe the event as played.
+    Only the ratings change (Elo_Before, Elo_After, Elo_Delta). Boards, Pct, IMP, Score and the ranks describe the
+    event as played, so a percentage always belongs to the rank beside it. The re-rated entrant keeps the field it
+    met in each event (Field_Elo of the replay over all boards), so the other entrants' ratings, robots included, do
+    not move. An event whose boards were all flagged leaves the entrant's rating where it was; before the first
+    rated event there is none (null), and the leaderboard leaves such an entrant out.
     """
     flagged = boards.filter(pl.col("Is_OffSys"))["Player_ID"].unique()
     if flagged.is_empty():
@@ -719,25 +720,23 @@ def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor:
     ids = flagged.implode()
     clean = boards.filter(pl.col("Player_ID").is_in(ids) & ~pl.col("Is_OffSys")).group_by(
         "tournament_id", "Player_ID").agg(
-        pl.len().cast(pl.Int32).alias("Boards"),
-        pl.col("Pct_NS").mean().alias("Pct"),
-        pl.col("IMP_NS").mean().alias("IMP"),
-        pl.col("Score_NS").sum().alias("Score"),
+        pl.len().cast(pl.Int32).alias("_rated_boards"),
+        pl.col("Pct_NS").mean().alias("_rated_pct"),
     )
     redo = (
         sessions.filter(pl.col("Player_ID").is_in(ids))
-        .drop("Boards", "Pct", "IMP", "Score", "Elo_Before", "Elo_After", "Elo_Delta")
-        .join(clean, on=["tournament_id", "Player_ID"], how="inner")
+        .drop("Elo_Before", "Elo_After", "Elo_Delta")
+        .join(clean, on=["tournament_id", "Player_ID"], how="left")
         .sort("Event_Time", "tournament_id")
     )
     k = _k(k_factor)
     ratings: Dict[str, float] = {}
     games: Dict[str, int] = {}
-    before: List[float] = []
-    after: List[float] = []
+    before: List[Optional[float]] = []
+    after: List[Optional[float]] = []
     for player, pct, played, in_event, field in redo.select(
-            "Player_ID", "Pct", "Boards", "Boards_In_Event", "Field_Elo").iter_rows():
-        rating = ratings.get(player, DEFAULT_ELO)
+            "Player_ID", "_rated_pct", "_rated_boards", "Boards_In_Event", "Field_Elo").iter_rows():
+        rating = ratings.get(player, DEFAULT_ELO if played else None)
         before.append(rating)
         if pct is not None and field is not None:
             n = games.get(player, 0)
@@ -1093,7 +1092,8 @@ def rated_selection(
 
     shadows (Player_IDs of shadow_boards, brill_shadows.py) adds those replayed robots: scored against the real
     field, rated against the real entrants' all-board ratings, as-if ranks. The real rows are the same with or
-    without them. With exclude_psych a shadow's own off-system boards leave its rating too.
+    without them. With exclude_psych a shadow's own off-system boards leave its rating too, and like an entrant's
+    row its percentage and ranks count every board.
     """
     selected = filter_frame(boards, event_type_choice, scoring)
     sessions = rate_sessions(session_table(selected))
@@ -1101,8 +1101,9 @@ def rated_selection(
     if shadows and shadow_boards is not None and not shadow_boards.is_empty():
         picked = filter_frame(shadow_boards.filter(pl.col("Player_ID").is_in(list(shadows))), event_type_choice, scoring)
     if not picked.is_empty():
-        rated = picked.filter(~pl.col("Is_OffSys")) if exclude_psych else picked
-        shadow_sessions = brill_shadows.shadow_sessions(rated, sessions)
+        shadow_sessions = brill_shadows.shadow_sessions(picked, sessions)
+        if exclude_psych:
+            shadow_sessions = exclude_psych_boards(picked, shadow_sessions)
     if exclude_psych:
         sessions = exclude_psych_boards(selected, sessions)
     if picked.is_empty():
@@ -1225,7 +1226,7 @@ def leaderboard(
         (pl.col("Site_Rank") == 1).sum().cast(pl.Int32).alias("Wins"),
         pl.col("Date").last().alias("Last_Played"),
         pl.col("Elo_After").last().alias("Elo_Raw"),
-    ).filter(pl.col("Games") >= min_games)
+    ).filter((pl.col("Games") >= min_games) & pl.col("Elo_Raw").is_not_null())
     if played.is_empty():
         return pl.DataFrame(schema={column: pl.String for column in LEADERBOARD_COLUMNS})
 

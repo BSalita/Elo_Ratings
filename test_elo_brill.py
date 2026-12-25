@@ -263,13 +263,28 @@ class LeaderboardTests(unittest.TestCase):
         self.assertTrue(plain.filter(others).equals(excluded.filter(others)))     # bob and the robot do not move
         ann0 = plain.filter(~others).row(0, named=True)
         ann1 = excluded.filter(~others).row(0, named=True)
-        self.assertEqual((ann0["Boards"], ann1["Boards"]), (3, 2))
+        # The event is shown as it was played: only the ratings differ.
+        ratings = {"Elo_Before", "Elo_After", "Elo_Delta"}
+        self.assertEqual({k: v for k, v in ann1.items() if k not in ratings},
+                         {k: v for k, v in ann0.items() if k not in ratings})
         # ann's flagged board was her best (100%); without it her score is 87.5%, against the same field.
-        self.assertAlmostEqual(ann1["Pct"], 87.5)
-        self.assertEqual(ann1["Field_Elo"], ann0["Field_Elo"])
         self.assertLess(ann1["Elo_After"], ann0["Elo_After"])
         self.assertAlmostEqual(ann1["Elo_After"], elo_brill.calculate_elo_from_percentage(
             ann0["Elo_Before"], 87.5, ann0["Field_Elo"], k_factor=elo_brill.k_for(0) * 2 / 3))
+        # every board flagged in her only event: it is shown as played, she has no rating and no place on the list
+        all_flagged = self.boards.with_columns((pl.col("Player_ID") == "H:ann").alias("Is_OffSys"))
+        _, rated = elo_brill.rated_selection(all_flagged, exclude_psych=True)
+        ann2 = rated.filter(~others).row(0, named=True)
+        self.assertEqual((ann2["Boards"], ann2["Pct_Rank"], ann2["Elo_After"]), (3, ann0["Pct_Rank"], None))
+        table = elo_brill.leaderboard(all_flagged, rated, self.scale, min_games=1)
+        self.assertEqual(sorted(table["Player_Name"].to_list()), ["bob", "bot"])
+        # the same in a second event: her rating stays where the first one left it
+        second = all_flagged.with_columns(
+            pl.lit("t2").alias("tournament_id"), pl.lit("2026-11-02T11:00:00+00:00").alias("Event_Time"))
+        _, both = elo_brill.rated_selection(pl.concat([boards, second]), exclude_psych=True)
+        first, last = both.filter(~others).sort("Event_Time").to_dicts()
+        self.assertEqual(first["Elo_After"], ann1["Elo_After"])
+        self.assertEqual((last["Elo_After"], last["Elo_Delta"]), (ann1["Elo_After"], 0.0))
         # nothing flagged: unchanged
         none = self.boards.with_columns(pl.lit(False).alias("Is_OffSys"))
         self.assertTrue(elo_brill.rated_selection(none)[1].equals(elo_brill.rated_selection(none, exclude_psych=True)[1]))

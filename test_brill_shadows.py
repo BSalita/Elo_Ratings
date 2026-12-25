@@ -81,6 +81,22 @@ def test_shadow_elo_uses_the_real_field_rating():
     assert shadow["Elo_After"] == pytest.approx(expected)
 
 
+def test_shadow_event_is_shown_as_played_when_psych_bids_are_excluded():
+    real = _real()
+    sb = _shadows(real, _raw([100, -50])).with_columns((pl.col("Board") == 2).alias("Is_OffSys"))
+
+    def row(exclude: bool) -> dict:
+        _, sessions = elo_brill.rated_selection(real, exclude_psych=exclude, shadow_boards=sb, shadows=("S:MortyAI",))
+        return sessions.filter(brill_shadows.shadow_flag()).row(0, named=True)
+
+    played, rated = row(False), row(True)
+    ratings = {"Elo_Before", "Elo_After", "Elo_Delta"}
+    assert {k: v for k, v in rated.items() if k not in ratings} == {k: v for k, v in played.items() if k not in ratings}
+    # Board 1 alone (66.7%) rates it, with half the weight: one of the two boards.
+    assert rated["Elo_After"] == pytest.approx(
+        calculate_elo_from_percentage(DEFAULT_ELO, 200 / 3, DEFAULT_ELO, k_factor=K_FACTOR / 2))
+
+
 def test_shadow_leaves_out_events_where_the_entrant_does_not_bid():
     real = pl.concat([_real(), _real("Daily IMP - Declare only", "t2", "2026-11-02T11:00:00+00:00")])
     sb = _shadows(real, pl.concat([_raw([100, 100]), _raw([100, 100], "t2")]))
