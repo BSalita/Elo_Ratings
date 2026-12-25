@@ -139,6 +139,10 @@ QUALITY_METRIC_DEFINITIONS = {
         "results whose club did not play the official deal (Deal_Mismatch) are left "
         "out of every metric above"
     ),
+    "ranks": (
+        "a rank needs 30 boards behind the figure (contracts declared, leads made, sacrifice chances); "
+        "below that the figure is shown, the rank is empty and the row comes last in a list sorted by it"
+    ),
 }
 
 

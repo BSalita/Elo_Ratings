@@ -38,7 +38,10 @@ def _quality(id_column: str, ids: list[str]) -> pl.DataFrame:
             "par_contract_rate": [0.9, 0.1, 0.8][: len(ids)],
             "sacrifice_rate": [0.2, 0.8, 0.5][: len(ids)],
             "dd_tricks_diff_avg": [0.9, 0.1, 0.8][: len(ids)],
-            "dd_tricks_declared": [2, 1, 1][: len(ids)],
+            "dd_tricks_declared": [40, 30, 35][: len(ids)],
+            "par_suit_boards": [80, 60, 70][: len(ids)],
+            "par_contract_boards": [160, 120, 140][: len(ids)],
+            "sacrifice_boards": [40, 30, 35][: len(ids)],
             "lead_cost_avg": [0.25, 1.0, None][: len(ids)],
             "lead_best_rate": [0.75, 0.0, None][: len(ids)],
             "leads_scored": [4, 2, 0][: len(ids)],
@@ -208,6 +211,10 @@ def test_pair_quality_rank_can_differ_from_elo_rank() -> None:
             "par_contract_rate": [0.9, 0.8, 0.7],
             "sacrifice_rate": [0.1, 0.9, 0.5],
             "dd_tricks_diff_avg": [0.9, 0.8, 0.7],
+            "dd_tricks_declared": [30, 31, 32],
+            "par_suit_boards": [30, 31, 32],
+            "par_contract_boards": [60, 62, 64],
+            "sacrifice_boards": [30, 31, 32],
             "lead_cost_avg": [0.5, 0.4, 0.3],
             "lead_best_rate": [0.5, 0.6, 0.7],
             "leads_scored": [2, 5, 10],
@@ -226,6 +233,60 @@ def test_pair_quality_rank_can_differ_from_elo_rank() -> None:
     assert table.get_column("Rank").to_list() == [1, 2, 3]
     assert table.get_column("Quality_Rank").to_list() == [2, 3, 1]
     assert table.filter(pl.col("Pair_ID") == "A").item(0, "Sacrifice_Rank") == 3
+
+
+def test_a_rank_needs_thirty_boards() -> None:
+    few = _quality("player_id", ["1", "2", "3"]).with_columns(
+        pl.when(pl.col("player_id") == "1").then(29).otherwise(pl.col(column)).alias(column)
+        for column in ("dd_tricks_declared", "par_suit_boards", "sacrifice_boards")
+    )
+    table, _sql, _anchor = reports.run_top_players_favorite(_player_results(), top_n=4, min_games=10, quality_df=few)
+    rows = {row["Player_ID"]: row for row in table.to_dicts()}
+
+    # The figures stay, the ranks go to the others.
+    assert (rows["1"]["DD_Tricks_Diff_Avg"], rows["1"]["Par_Suit_Rate_Pct"]) == (0.9, 90.0)
+    for rank in ("DD_Tricks_Diff_Rank", "Par_Suit_Rank", "Sacrifice_Rank", "Quality_Rank"):
+        assert rows["1"][rank] is None, rank
+    assert rows["1"]["Par_Contract_Rank"] == 1
+    assert (rows["3"]["DD_Tricks_Diff_Rank"], rows["2"]["DD_Tricks_Diff_Rank"]) == (1, 2)
+    assert (rows["3"]["Quality_Rank"], rows["2"]["Quality_Rank"]) == (1, 2)
+
+
+def test_the_best_lists_begin_with_thirty_boards() -> None:
+    table = pl.DataFrame(
+        {
+            "Player_ID": ["few", "good", "fair", "none"],
+            "Rank": [1, 2, 3, 4],
+            "DD_Tricks_Diff_Avg": [2.0, 0.3, 0.1, None],
+            "DD_Tricks_Diff_Rank": [None, 1, 2, None],
+            "Par_Contract_Rate_Pct": [100.0, 60.0, 55.0, None],
+            "Par_Contract_Rank": [None, 1, 2, None],
+            "Lead_Cost_Avg": [0.0, 0.2, 0.3, None],
+            "Leads_Scored": [29, 30, 200, None],
+        }
+    )
+    for column in ("DD_Tricks_Diff_Avg", "Par_Contract_Rate_Pct", "Lead_Cost_Avg"):
+        ordered = reports.order_leaderboard(table, column, None)
+        assert ordered.get_column("Player_ID").to_list() == ["good", "fair", "few", "none"], column
+    worst_first = reports.order_leaderboard(table, "DD_Tricks_Diff_Avg", False)
+    assert worst_first.get_column("Player_ID").to_list() == ["fair", "good", "few", "none"]
+
+
+def test_the_boards_behind_the_rates_are_counted(tmp_path) -> None:
+    _write_quality_cache(tmp_path)
+    stored, _pairs, _status = reports.load_quality_sidecars(tmp_path)
+    players, pairs, _status = reports.load_filtered_quality_sidecars(
+        pl.DataFrame({"tournament_id": ["10", "20"]}), tmp_path
+    )
+    counts = ["par_suit_boards", "par_contract_boards", "sacrifice_boards"]
+
+    assert stored is not None and players is not None and pairs is not None
+    # Board 100: North declares. Board 200: East declares with a chance to sacrifice.
+    assert stored.select(counts).rows() == [(1, 2, 0)]
+    assert dict(zip(players["player_id"], players.select(counts).rows())) == {
+        "1": (1, 2, 0), "3": (1, 2, 0), "2": (1, 2, 1), "4": (1, 2, 1),
+    }
+    assert dict(zip(pairs["pair_id"], pairs.select(counts).rows())) == {"1_3": (1, 2, 0), "2_4": (1, 2, 1)}
 
 
 def test_missing_quality_cache_is_explicitly_unavailable(tmp_path) -> None:
@@ -463,6 +524,7 @@ def test_tricks_dd_sort_outranks_elo_and_keeps_nulls_last() -> None:
             "Rank": [1, 2, 3],
             "Player_Elo": [2000, 1500, 1400],
             "DD_Tricks_Diff_Avg": [0.1, 1.5, None],
+            "DD_Tricks_Diff_Rank": [2, 1, None],
             "Pct_Stdev": [8.0, 2.0, 1.0],
         }
     )
@@ -534,6 +596,7 @@ def test_lead_cost_sorts_lowest_first_and_keeps_nulls_last() -> None:
             "Rank": [1, 2, 3],
             "Lead_Cost_Avg": [0.8, None, 0.2],
             "Lead_Best_Pct": [40.0, None, 70.0],
+            "Leads_Scored": [50, 50, 50],
             "SD_Lead_Cost_Avg": [0.3, 0.1, None],
         }
     )

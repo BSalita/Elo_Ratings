@@ -45,6 +45,7 @@ from elo_favorites import (
 from elo_session_common import results_url_status
 from ffbridge_quality_pipeline import (
     BOARD_FILENAME as QUALITY_BOARD_FILENAME,
+    FIELD_MIN_BOARDS,
     QUALITY_METRIC_DEFINITIONS,
     SCHEMA_VERSION as QUALITY_SCHEMA_VERSION,
     build_pair_sidecar,
@@ -80,6 +81,12 @@ _QUALITY_METRIC_COLUMNS = (
     "leads_scored",
     "sd_lead_cost_avg",
 )
+# Boards behind the three rates whose number the sidecar files do not hold (_with_board_counts adds them).
+_QUALITY_COUNT_COLUMNS = ("par_suit_boards", "par_contract_boards", "sacrifice_boards")
+_PLAYER_COLUMN_SIDES = {
+    "Player_ID_N": "NS", "Player_ID_S": "NS", "Player_ID_E": "EW", "Player_ID_W": "EW",
+}
+_PAIR_COLUMN_SIDES = {"Pair_ID_NS": "NS", "Pair_ID_EW": "EW"}
 _FIELD_OUTPUT_COLUMNS = (
     "Bid_DD_Pct", "Bid_DD_HW",
     "Declarer_vs_Field", "Declarer_vs_Field_HW",
@@ -109,6 +116,18 @@ _QUALITY_OUTPUT_COLUMNS = (
     "Leads_Scored",
     "SD_Lead_Cost_Avg",
 )
+# A figure from a handful of boards is luck. Sorted by one of these figures, a row takes part only when the
+# figure rests on FIELD_MIN_BOARDS boards; the others follow at the end, like blanks.
+_ENOUGH_BOARDS = {
+    "DD_Tricks_Diff_Avg": pl.col("DD_Tricks_Diff_Rank").is_not_null(),
+    "Par_Suit_Rate_Pct": pl.col("Par_Suit_Rank").is_not_null(),
+    "Par_Contract_Rate_Pct": pl.col("Par_Contract_Rank").is_not_null(),
+    "Sacrifice_Rate_Pct": pl.col("Sacrifice_Rank").is_not_null(),
+    **{
+        column: pl.col("Leads_Scored").fill_null(0) >= FIELD_MIN_BOARDS
+        for column in ("Lead_Cost_Avg", "Lead_Best_Pct", "SD_Lead_Cost_Avg")
+    },
+}
 
 # Default direction: higher is better, except ranks, dispersion and lead cost.
 _LEADERBOARD_SORT_ASCENDING = frozenset({
@@ -168,6 +187,7 @@ LEADERBOARD_SORT_FAVORITES = (
         "help": (
             "Call ffbridge_top_players with sort_by=DD_Tricks_Diff_Avg, "
             "sort_descending=true, plus club, date_range, and min_games. "
+            f"Players with fewer than {FIELD_MIN_BOARDS} contracts behind the average come last. "
             "Do not recompute Tricks-DD from board rows."
         ),
         "statements": [],
@@ -196,7 +216,8 @@ LEADERBOARD_SORT_FAVORITES = (
         "title": "Best par-contract rate",
         "help": (
             "Call ffbridge_top_players with sort_by=Par_Contract_Rate_Pct "
-            "and sort_descending=true, plus club, date_range, and min_games."
+            "and sort_descending=true, plus club, date_range, and min_games. "
+            f"Players with fewer than {FIELD_MIN_BOARDS} boards behind the rate come last."
         ),
         "statements": [],
         "tool": "ffbridge_top_players",
@@ -211,7 +232,8 @@ LEADERBOARD_SORT_FAVORITES = (
         "help": (
             "Call ffbridge_top_players with sort_by=Lead_Cost_Avg and "
             "sort_descending=false, plus club, date_range, and min_games. "
-            "Leads_Scored is the number of leads behind the average."
+            "Leads_Scored is the number of leads behind the average; players with "
+            f"fewer than {FIELD_MIN_BOARDS} come last."
         ),
         "statements": [],
         "tool": "ffbridge_top_players",
@@ -295,7 +317,7 @@ def order_leaderboard(
     sort_by: Optional[str],
     sort_descending: Optional[bool],
 ) -> pl.DataFrame:
-    """Sort a finished leaderboard. Blanks stay last in either direction."""
+    """Sort a finished leaderboard. Blanks stay last in either direction, and so do figures from too few boards."""
     spec = leaderboard_sort_spec(sort_by, sort_descending)
     if spec is None or table.is_empty():
         return table
@@ -304,7 +326,11 @@ def order_leaderboard(
         raise ValueError(
             f"Cannot sort by {column!r}; this leaderboard has {table.columns}"
         )
-    return table.sort(column, descending=descending, nulls_last=True)
+    if column not in _ENOUGH_BOARDS:
+        return table.sort(column, "Rank", descending=[descending, False], nulls_last=True)
+    return table.sort(
+        _ENOUGH_BOARDS[column], column, "Rank", descending=[True, descending, False], nulls_last=True
+    )
 
 API_BACKEND_KEYS = {
     "FFBridge Classic API": "FFBridge_Classic_API",
@@ -586,6 +612,32 @@ def _validate_quality_frame(
     return normalized
 
 
+def _with_board_counts(
+    sidecar: pl.DataFrame,
+    boards: pl.LazyFrame,
+    *,
+    id_column: str,
+    sides: Dict[str, str],
+) -> pl.DataFrame:
+    """Add the number of boards behind the par-suit, par-contract and sacrifice rates of each player or pair.
+
+    ``sides`` names the id columns of the board file and the direction each of them sat in.
+    """
+    counts = pl.concat([
+        boards.filter(~pl.col("Deal_Mismatch")).select(
+            pl.col(column).cast(pl.Utf8).alias(id_column),
+            ((pl.col("Pair_Declarer_Direction") == side) & pl.col("Is_Par_Suit").is_not_null()).alias("par_suit_boards"),
+            pl.col(f"Par_Contract_Score_{side}").is_not_null().alias("par_contract_boards"),
+            ((pl.col("Pair_Declarer_Direction") == side) & pl.col("Sacrifice_Opportunity")
+             & pl.col("Is_Sacrifice").is_not_null()).alias("sacrifice_boards"),
+        )
+        for column, side in sides.items()
+    ]).group_by(id_column).agg(pl.col(_QUALITY_COUNT_COLUMNS).sum()).collect(engine="streaming")
+    return sidecar.with_columns(pl.col(id_column).cast(pl.Utf8)).join(
+        counts, on=id_column, how="left", validate="1:1"
+    )
+
+
 def _load_quality_sidecars_unlocked(
     cache_dir: Optional[pathlib.Path] = None,
 ) -> Tuple[Optional[pl.DataFrame], Optional[pl.DataFrame], Dict[str, Any]]:
@@ -656,6 +708,9 @@ def _load_quality_sidecars_unlocked(
             id_column="pair_id",
             path=pairs_path,
         )
+        boards = pl.scan_parquet(boards_path)
+        players = _with_board_counts(players, boards, id_column="player_id", sides=_PLAYER_COLUMN_SIDES)
+        pairs = _with_board_counts(pairs, boards, id_column="pair_id", sides=_PAIR_COLUMN_SIDES)
     except (OSError, pl.exceptions.PolarsError) as exc:
         raise ValueError(f"Corrupt FFBridge quality cache under {quality_dir}: {exc}") from exc
 
@@ -772,9 +827,14 @@ def _build_filtered_quality_sidecars(
     }
     if board_quality.is_empty():
         return None, None, scoped_status
+    boards = board_quality.lazy()
     return (
-        build_player_sidecar(board_quality),
-        build_pair_sidecar(board_quality),
+        _with_board_counts(
+            build_player_sidecar(board_quality), boards, id_column="player_id", sides=_PLAYER_COLUMN_SIDES
+        ),
+        _with_board_counts(
+            build_pair_sidecar(board_quality), boards, id_column="pair_id", sides=_PAIR_COLUMN_SIDES
+        ),
         scoped_status,
     )
 
@@ -835,7 +895,10 @@ def _attach_quality_sidecar(
     leaderboard_id: str,
     quality_id: str,
 ) -> pl.DataFrame:
-    """Left-join metrics and rank them over the full qualifying leaderboard."""
+    """Left-join metrics and rank them over the full qualifying leaderboard.
+
+    A rank needs FIELD_MIN_BOARDS boards behind the figure; below that the figure is shown without a rank.
+    """
     if quality_df is None or leaderboard.is_empty():
         return leaderboard
 
@@ -853,22 +916,17 @@ def _attach_quality_sidecar(
             pl.lit(None, dtype=pl.UInt32).alias("dd_tricks_declared")
         )
     joined = joined.with_columns(
-        pl.col("par_suit_rate")
+        pl.when(pl.col(boards) >= FIELD_MIN_BOARDS)
+        .then(pl.col(figure))
         .rank(method="min", descending=True)
         .cast(pl.Int32)
-        .alias("Par_Suit_Rank"),
-        pl.col("par_contract_rate")
-        .rank(method="min", descending=True)
-        .cast(pl.Int32)
-        .alias("Par_Contract_Rank"),
-        pl.col("sacrifice_rate")
-        .rank(method="min", descending=True)
-        .cast(pl.Int32)
-        .alias("Sacrifice_Rank"),
-        pl.col("dd_tricks_diff_avg")
-        .rank(method="min", descending=True)
-        .cast(pl.Int32)
-        .alias("DD_Tricks_Diff_Rank"),
+        .alias(rank)
+        for figure, boards, rank in (
+            ("par_suit_rate", "par_suit_boards", "Par_Suit_Rank"),
+            ("par_contract_rate", "par_contract_boards", "Par_Contract_Rank"),
+            ("sacrifice_rate", "sacrifice_boards", "Sacrifice_Rank"),
+            ("dd_tricks_diff_avg", "dd_tricks_declared", "DD_Tricks_Diff_Rank"),
+        )
     )
     composite_present = (
         pl.col("Par_Suit_Rank").is_not_null()
@@ -918,7 +976,7 @@ def _attach_quality_sidecar(
             field_out.append(((pl.col(raw + suffix) * scale).round(digits) if raw + suffix in joined.columns
                               else pl.lit(None, dtype=pl.Float64)).alias(name))
     joined = joined.with_columns(field_out)
-    return joined.drop([*_QUALITY_METRIC_COLUMNS, "_quality_score"]).select(
+    return joined.drop([*_QUALITY_METRIC_COLUMNS, *_QUALITY_COUNT_COLUMNS, "_quality_score"]).select(
         *leaderboard.columns,
         *_QUALITY_OUTPUT_COLUMNS,
         *_FIELD_OUTPUT_COLUMNS,
