@@ -1084,6 +1084,19 @@ def _apply_platinum_event_filter(df: pl.DataFrame) -> pl.DataFrame:
     return df.filter(platinum_mp_color_expr())
 
 
+# ACBL's is_virtual_game is true for a game of a virtual club. It is false or empty for a game at the table:
+# the club results up to June 2023 have about 100,000 sessions without a flag, and none of them was online.
+_ONLINE_FILTER_SQL = {"Local Only": "is_virtual_game IS NOT TRUE", "Online Only": "is_virtual_game IS TRUE"}
+
+
+def _filter_online(data, online_filter: str):
+    """The Polars twin of ``_ONLINE_FILTER_SQL`` for a frame or lazy frame with that column."""
+    if online_filter not in _ONLINE_FILTER_SQL:
+        return data
+    is_online = pl.col("is_virtual_game").fill_null(False)
+    return data.filter(is_online if online_filter == "Online Only" else ~is_online)
+
+
 def _self_filter_sql_clauses(
     full_df: pl.DataFrame,
     date_from: datetime | None,
@@ -1094,10 +1107,8 @@ def _self_filter_sql_clauses(
     clauses: list[str] = []
     if date_from is not None and "Date" in full_df.columns:
         clauses.append(f"Date >= {_duckdb_timestamp_literal(date_from)}")
-    if online_filter == "Local Only" and "is_virtual_game" in full_df.columns:
-        clauses.append("is_virtual_game = false")
-    elif online_filter == "Online Only" and "is_virtual_game" in full_df.columns:
-        clauses.append("is_virtual_game IS NULL")
+    if online_filter in _ONLINE_FILTER_SQL and "is_virtual_game" in full_df.columns:
+        clauses.append(_ONLINE_FILTER_SQL[online_filter])
     bucket = strata_label_to_bucket(strata)
     if bucket is not None:
         _require_strata_column(full_df)
@@ -1583,10 +1594,7 @@ def _apply_crossover_filters(
         day = pl.col("Date").cast(pl.Utf8).str.slice(0, 10)
         lf = lf.filter(day >= date_from.strftime("%Y-%m-%d"))
     if "is_virtual_game" in names:
-        if online_filter == "Local Only":
-            lf = lf.filter(pl.col("is_virtual_game") == False)  # noqa: E712
-        elif online_filter == "Online Only":
-            lf = lf.filter(pl.col("is_virtual_game").is_null())
+        lf = _filter_online(lf, online_filter)
     bucket = strata_label_to_bucket(strata)
     if bucket is not None:
         _require_strata_column(lf, names=names)
@@ -2502,10 +2510,8 @@ def acbl_detail(
             t_load_end = time.perf_counter()
 
             t_filter_start = time.perf_counter()
-            if online_filter == "Local Only" and "is_virtual_game" in df.columns:
-                df = df.filter(pl.col("is_virtual_game") == False)
-            elif online_filter == "Online Only" and "is_virtual_game" in df.columns:
-                df = df.filter(pl.col("is_virtual_game").is_null())
+            if "is_virtual_game" in df.columns:
+                df = _filter_online(df, online_filter)
             bucket = strata_label_to_bucket(strata)
             if bucket is not None:
                 _require_strata_column(df)
