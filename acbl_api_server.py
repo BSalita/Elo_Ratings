@@ -957,24 +957,20 @@ def _arrow_table_for(source_path: str) -> pa.Table:
     return table
 
 
-def load_elo_ratings(club_or_tournament: str, columns: list[str] | None = None, date_from: datetime | None = None) -> pl.DataFrame:
-    """Return a (possibly filtered) view of the cached full frame."""
+def load_elo_ratings(club_or_tournament: str, player_id: str, columns: list[str],
+                     date_from: datetime | None = None) -> pl.DataFrame:
+    """The boards of the cached full frame with ``player_id`` in any seat, reduced to ``columns`` and dates.
+
+    The player comes first: every filter copies the rows it keeps, and starting from all rows took
+    7 to 14 GB for a moment on the club frame.
+    """
     full_df = _load_full_frame(club_or_tournament)
-    schema_map = load_elo_ratings_schema_map(club_or_tournament)
-    df = full_df
-
-    if columns:
-        columns = list(dict.fromkeys(columns))
-        if date_from is not None and "Date" in schema_map and "Date" not in columns:
-            columns = ["Date", *columns]
-        valid = [c for c in columns if c in df.columns]
-        if valid:
-            df = df.select(valid)
-
-    if date_from is not None and "Date" in df.columns:
-        df = df.filter(pl.col("Date") >= pl.lit(date_from))
-
-    return df
+    columns = [c for c in dict.fromkeys(["Date", *columns]) if c in full_df.columns]
+    in_any_seat = pl.any_horizontal([_player_id_is(full_df, f"Player_ID_{seat}", player_id) for seat in "NESW"])
+    boards = full_df.lazy().filter(in_any_seat).select(columns)
+    if date_from is not None:
+        boards = boards.filter(pl.col("Date") >= pl.lit(date_from))
+    return boards.collect()
 
 
 def _get_db_connection() -> duckdb.DuckDBPyConnection:
@@ -2485,6 +2481,12 @@ def acbl_detail(
             t_parse_start = time.perf_counter()
             _reject_club_platinum(club_or_tournament, platinum_events)
             parsed_date_from = None if not date_from else datetime.fromisoformat(date_from)
+            if rating_type == "Players" and not player_id:
+                raise HTTPException(status_code=400, detail="player_id is required for Players detail.")
+            if rating_type == "Pairs" and not pair_ids:
+                raise HTTPException(status_code=400, detail="pair_ids is required for Pairs detail.")
+            # A pair's boards are among its first player's; _build_pair_detail picks them out.
+            whose_boards = str(player_id) if rating_type == "Players" else str(pair_ids).split("-", 1)[0]
             t_parse_end = time.perf_counter()
 
             t_load_start = time.perf_counter()
@@ -2495,7 +2497,7 @@ def acbl_detail(
                 # The platinum filter reads mp_color; without it in the
                 # projection every Platinum drill-down failed with a 500.
                 required_columns.append("mp_color")
-            df = load_elo_ratings(club_or_tournament, columns=required_columns, date_from=parsed_date_from)
+            df = load_elo_ratings(club_or_tournament, whose_boards, required_columns, parsed_date_from)
             df = _filter_valid_percentages_acbl(df)
             t_load_end = time.perf_counter()
 
@@ -2514,13 +2516,9 @@ def acbl_detail(
 
             t_build_start = time.perf_counter()
             if rating_type == "Players":
-                if not player_id:
-                    raise HTTPException(status_code=400, detail="player_id is required for Players detail.")
                 detail = _build_player_detail(df, player_id=str(player_id), elo_rating_type=elo_rating_type,
                                               club_or_tournament=club_or_tournament)
             else:
-                if not pair_ids:
-                    raise HTTPException(status_code=400, detail="pair_ids is required for Pairs detail.")
                 detail = _build_pair_detail(df, pair_ids=str(pair_ids), elo_rating_type=elo_rating_type,
                                             club_or_tournament=club_or_tournament)
             detail = _attach_detail_awards(

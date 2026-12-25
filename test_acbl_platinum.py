@@ -142,8 +142,8 @@ class PlatinumAwardTests(unittest.TestCase):
 
         seen: list[list[str]] = []
 
-        def fake_load(club_or_tournament, columns=None, date_from=None):
-            seen.append(list(columns or []))
+        def fake_load(club_or_tournament, player_id, columns, date_from=None):
+            seen.append(list(columns))
             raise RuntimeError("stop after the load")
 
         with mock.patch.object(server, "load_elo_ratings", fake_load),                 mock.patch.object(server, "load_elo_ratings_schema_map", return_value={}):
