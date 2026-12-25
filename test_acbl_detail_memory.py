@@ -23,7 +23,7 @@ def _frame() -> pl.DataFrame:
     columns: dict = {
         "Date": [datetime.datetime(2026, 1, 1) + datetime.timedelta(days=board) for board in range(N_BOARDS)],
         "session_id": list(range(N_BOARDS)),
-        "event_id": list(range(N_BOARDS)),
+        "event_id": [1_000_000 + board for board in range(N_BOARDS)],
         "Board": [1] * N_BOARDS,
         "Pct_NS": [0.6] * N_BOARDS,
         "is_virtual_game": [False] * N_BOARDS,
@@ -76,6 +76,12 @@ class DetailMemoryTests(unittest.TestCase):
             rows, taken = self._detail(rating_type="Pairs", pair_ids=pair)
             self.assertEqual([(row["Session"], row["Side"]) for row in rows], [(4, "NS"), (3, "NS")])
             self.assertLessEqual(taken, 4)
+
+    def test_a_row_names_the_game_by_both_numbers_and_the_service_says_which_is_which(self) -> None:
+        rows, _ = self._detail(player_id=str(ME), date_from="2026-01-09")
+        self.assertEqual([(row["Session"], row["Event_ID"]) for row in rows], [(9, 1_000_009)])
+        self.assertIn("``Event_ID`` the number of its results", api.acbl_detail.__doc__)
+        self.assertIn("want its ``event_id``", api.acbl_sql.__doc__)
 
     def test_nobody(self) -> None:
         for unknown in ("9999999", "J123456"):

@@ -2416,7 +2416,8 @@ def acbl_sql(
     """Run SELECT/WITH SQL against the filtered board-level DuckDB table ``self``.
 
     ``self`` includes ``Is_Sacrifice_Opportunity`` (true when ``Par_Declarer`` < 0).
-    ``Par_Contract_NS`` and ``Par_Contract_EW`` are not on this table.
+    ``Par_Contract_NS`` and ``Par_Contract_EW`` are not on this table. For a club game ``session_id`` is ACBL's
+    internal number; the results and postmortem services want its ``event_id``.
     """
     with _REPORT_LOCK:
         try:
@@ -2514,7 +2515,11 @@ def acbl_detail(
         description="Tournament only: restrict session history to platinum-awarding events.",
     ),
 ) -> dict:
-    """Return board detail with the published session Results_URL."""
+    """Return board detail with the published session Results_URL.
+
+    A club game has two numbers: ``Session`` is ACBL's internal session number, ``Event_ID`` the number of its results
+    page, which the results and postmortem services call ``session_id``. They were the same until 28 April 2026.
+    """
     with _REPORT_LOCK:
         started_at = datetime.now()
         t0 = time.perf_counter()
