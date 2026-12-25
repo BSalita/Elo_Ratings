@@ -956,9 +956,8 @@ def acbl_equivalent(table: pl.DataFrame, sessions: pl.DataFrame) -> pl.DataFrame
         return table.with_columns(*[pl.lit(None, dtype=pl.Int32).alias(c) for c in ACBL_EQUIVALENT_COLUMNS])
     delta = 2.0 * (pl.col("Elo_Raw").cast(pl.Float64) - float(anchor[-1]))
     return table.with_columns(
-        acbl_shown(ACBL_ANCHOR_ELO + delta).round(0).cast(pl.Int32).alias("ACBL_Elo_Est"),
-        acbl_shown(ACBL_ANCHOR_LO + delta).round(0).cast(pl.Int32).alias("ACBL_Elo_Lo"),
-        acbl_shown(ACBL_ANCHOR_HI + delta).round(0).cast(pl.Int32).alias("ACBL_Elo_Hi"),
+        *(acbl_shown(anchor_rating + delta).clip(0, 3500).round(0).cast(pl.Int32).alias(column)  # the page's own limits
+          for anchor_rating, column in zip((ACBL_ANCHOR_ELO, ACBL_ANCHOR_LO, ACBL_ANCHOR_HI), ACBL_EQUIVALENT_COLUMNS)),
     )
 
 

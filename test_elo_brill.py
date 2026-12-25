@@ -352,6 +352,13 @@ class AcblEquivalentTests(unittest.TestCase):
         via_display = step * (a["Elo"] - b["Elo"])
         self.assertLessEqual(abs((a["ACBL_Elo_Est"] - b["ACBL_Elo_Est"]) - via_display), step + 1)
 
+    def test_the_estimate_keeps_the_limits_of_the_acbl_page(self) -> None:
+        anchor = elo_brill.ACBL_ANCHOR_PLAYER_ID
+        table = pl.DataFrame({"Player_ID": [anchor, "H:weak", "H:strong"], "Elo_Raw": [1200.0, 1000.0, 1400.0]})
+        sessions = pl.DataFrame({"Player_ID": [anchor], "Event_Time": ["t"], "tournament_id": ["t1"], "Elo_After": [1200.0]})
+        rows = elo_brill.acbl_equivalent(table, sessions).select(elo_brill.ACBL_EQUIVALENT_COLUMNS).rows()
+        self.assertEqual(rows, [(1863, 1688, 2026), (0, 0, 0), (3500, 3500, 3500)])
+
     def test_no_anchor_in_view_gives_nulls(self) -> None:
         boards = self.boards.filter(pl.col("Player_ID") != elo_brill.ACBL_ANCHOR_PLAYER_ID)
         sessions = elo_brill.rate_sessions(elo_brill.session_table(boards))
