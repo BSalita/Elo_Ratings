@@ -25,7 +25,9 @@ os.environ["FOR_DISABLE_CONSOLE_CTRL_HANDLER"] = "1"
 
 import pathlib
 import re
+import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple, List, Dict, Any
@@ -108,6 +110,7 @@ from elo_common import (
     render_app_footer,
     footer_streamlit_app_diagnostics_line,
     get_cache_diagnostic_line,
+    replace_file,
     sync_state_to_url_params,
 )
 
@@ -1991,6 +1994,51 @@ def _results_cache_has_group_link_schema(results_path: pathlib.Path) -> bool:
     return "group_id" in pl.read_parquet_schema(results_path)
 
 
+def _elo_files_unusable(api_key: str, fetch_iv: bool) -> str:
+    """Why the persisted parquet set cannot be shown at all; empty when it can, however old it is."""
+    key = _resolve_elo_cache_key(api_key, fetch_iv)
+    if key is None:
+        return "missing or unreadable parquet"
+    results_path, players_path, meta_path = _elo_cache_paths(key)
+    if not (
+        results_path.exists()
+        and players_path.exists()
+        and _elo_pair_cache_path(key).exists()
+        and meta_path.exists()
+    ):
+        return "missing or unreadable parquet"
+    if "Lancelot" in api_key:
+        try:
+            if not _results_cache_has_group_link_schema(results_path):
+                return "results cache predates FFBridge group links"
+        except Exception:
+            return "unreadable parquet schema"
+    if _newest_persisted_age_hours(api_key, fetch_iv) is None:
+        return "incomplete parquet metadata"
+    return ""
+
+
+def _has_recent_pending_scores(results_path: pathlib.Path) -> bool:
+    """Whether scores are still open in sessions that a rebuild would fetch again.
+
+    Older results are final for this program (RECENT_RESULTS_DAYS), so a rebuild finds the same gaps there.
+    """
+    first_day = datetime.now().date() - timedelta(days=lancelot_api.RECENT_RESULTS_DAYS)
+    return (
+        pl.scan_parquet(results_path)
+        .filter(
+            pl.col("date").cast(pl.Utf8).str.slice(0, 10) >= first_day.isoformat(),
+            (pl.col("score_status") == "provisional")
+            | (pl.col("scratch_score_status") == "unresolved")
+            | (pl.col("handicap_score_status") == "unresolved"),
+        )
+        .select(pl.len())
+        .collect()
+        .item()
+        > 0
+    )
+
+
 def _needs_elo_rebuild(
     api_key: str,
     fetch_iv: bool,
@@ -2000,27 +2048,11 @@ def _needs_elo_rebuild(
 ) -> Tuple[bool, str]:
     """Return (True, reason) when the persisted parquet must be recomputed."""
     del n_tournaments
-    key = _resolve_elo_cache_key(api_key, fetch_iv)
-    if key is None:
-        return True, "missing or unreadable parquet"
-    results_path, players_path, meta_path = _elo_cache_paths(key)
-    if not (
-        results_path.exists()
-        and players_path.exists()
-        and _elo_pair_cache_path(key).exists()
-        and meta_path.exists()
-    ):
-        return True, "missing or unreadable parquet"
-    if "Lancelot" in api_key:
-        try:
-            if not _results_cache_has_group_link_schema(results_path):
-                return True, "results cache predates FFBridge group links"
-        except Exception:
-            return True, "unreadable parquet schema"
-
+    unusable = _elo_files_unusable(api_key, fetch_iv)
+    if unusable:
+        return True, unusable
+    results_path, _players_path, meta_path = _elo_cache_paths(_resolve_elo_cache_key(api_key, fetch_iv))
     age = _newest_persisted_age_hours(api_key, fetch_iv)
-    if age is None:
-        return True, "incomplete parquet metadata"
     if age >= max_age_hours:
         return True, f"cache stale ({age:.1f}h >= {max_age_hours:g}h)"
 
@@ -2030,17 +2062,9 @@ def _needs_elo_rebuild(
     except Exception:
         return True, "incomplete parquet metadata"
     stats = meta.get("processing_stats") or {}
-    has_pending_scores = any(
-        int(stats.get(field, 0) or 0) > 0
-        for field in (
-            "provisional_rows",
-            "unresolved_scratch_rows",
-            "unresolved_handicap_rows",
-        )
-    )
     if (
-        has_pending_scores
-        and age >= lancelot_api.PENDING_RESULTS_CACHE_HOURS
+        age >= lancelot_api.PENDING_RESULTS_CACHE_HOURS
+        and _has_recent_pending_scores(results_path)
     ):
         return True, (
             f"pending scores due for refresh ({age:.1f}h >= "
@@ -2134,16 +2158,19 @@ def compute_and_persist_elo_dataset(
                 unsafe_allow_html=True,
             )
         _FFBRIDGE_ELO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        results_df.write_parquet(results_path)
-        players_df.write_parquet(players_path)
-        pairs_df.write_parquet(pairs_path)
-        meta_path.write_text(json.dumps({
+        meta_text = json.dumps({
             "scratch_ratings": scratch_ratings_dict,
             "handicap_ratings": handicap_ratings_dict,
             "processing_stats": stats,
             "processed_tournament_ids": stats.get("processed_tournament_ids", []),
             "built_at": built_at,
-        }), encoding="utf-8")
+        })
+        # The page and the API read these files while the builder writes them. The details come last: a
+        # new built_at tells the page to load the others again.
+        replace_file(results_path, results_df.write_parquet)
+        replace_file(players_path, players_df.write_parquet)
+        replace_file(pairs_path, pairs_df.write_parquet)
+        replace_file(meta_path, lambda path: path.write_text(meta_text, encoding="utf-8"))
         print(f"[ffbridge] persisted Elo dataset '{key}' to parquet", flush=True)
         _prune_old_elo_cache(api_key, fetch_iv, key)
     except Exception as exc:
@@ -2163,6 +2190,37 @@ def compute_and_persist_elo_dataset(
     }
 
 
+# After this time the builder may start again if the files are still old, for example without network.
+_ELO_BUILDER_RETRY_SECONDS = 30 * 60
+
+
+@st.cache_resource(show_spinner=False)
+def _elo_builder() -> Dict[str, Any]:
+    """The builder process that all visitors of this server share, and when it was started."""
+    return {"lock": threading.Lock(), "process": None, "started": None}
+
+
+def _build_elo_beside_the_page(api_name: str, max_age_hours: float) -> bool:
+    """Run build_ffbridge_elo_parquets.py --if-stale as its own process, one at a time. True while it runs.
+
+    Building in the page made the visitor wait about three minutes.
+    Until the new files are there the page shows the ratings it has.
+    """
+    builder = _elo_builder()
+    with builder["lock"]:
+        if builder["process"] is not None and builder["process"].poll() is None:
+            return True
+        if builder["started"] is not None and time.monotonic() - builder["started"] < _ELO_BUILDER_RETRY_SECONDS:
+            return False
+        script = pathlib.Path(__file__).resolve().with_name("build_ffbridge_elo_parquets.py")
+        builder["process"] = subprocess.Popen(
+            [sys.executable, str(script), "--api", api_name, "--if-stale", "--max-age-hours", f"{max_age_hours:g}"],
+            cwd=script.parent,
+        )
+        builder["started"] = time.monotonic()
+        return True
+
+
 def _persisted_built_at(api_key: str, fetch_iv: bool) -> Optional[str]:
     """``built_at`` of the parquet set on disk, or None when there is none."""
     key = _resolve_elo_cache_key(api_key, fetch_iv)
@@ -2180,7 +2238,6 @@ def load_ffbridge_elo_dataset(
     _all_tournaments: List[Dict[str, Any]],
     api_key: str,
     fetch_iv: bool,
-    n_tournaments: int,
 ) -> Dict[str, Any]:
     """Load the full FFBridge Elo dataset once per process, shared across sessions.
 
@@ -2377,7 +2434,7 @@ def _ffbridge_dataset_summary_line(
     n_tournaments: int,
     processing_stats: dict,
     result_rows: int,
-    list_fallback_note: str = "",
+    builder_note: str = "",
 ) -> str:
     """One-line Elo dataset load summary for the main-page caption."""
     missing_ids = processing_stats.get("missing_ids", [])
@@ -2392,8 +2449,8 @@ def _ffbridge_dataset_summary_line(
         f"{n_tournaments} tournaments",
         f"{result_rows:,} result rows",
     ]
-    if list_fallback_note:
-        parts.append(list_fallback_note)
+    if builder_note:
+        parts.append(builder_note)
     return " • ".join(parts)
 
 
@@ -3357,19 +3414,13 @@ def _load_main_content(
     
     # Fetch all tournaments
     max_age_hours = float(os.environ.get("FFBRIDGE_ELO_MAX_AGE_HOURS", "20"))
-    cache_age = _newest_persisted_age_hours(api_key, fetch_iv)
-    # Force a live list fetch when the parquet itself is stale. Lancelot also
-    # refreshes series lists after SESSION_LIST_CACHE_HOURS even without this
-    # flag, and falls back to the last good disk list if the API is empty.
-    force_list_refresh = cache_age is not None and cache_age >= max_age_hours
-    _load_debug_log(
-        f"tournament list fetch (force_refresh={force_list_refresh}, "
-        f"parquet_age={cache_age if cache_age is not None else 'none'})"
-    )
+    # Lancelot refreshes the series lists after SESSION_LIST_CACHE_HOURS and falls back to the last good
+    # disk list if the API is empty. The builder asks for new lists itself, so no visitor waits for that.
+    _load_debug_log("tournament list fetch")
 
     with st.spinner("Loading tournament data..."):
         all_tournaments, list_source = _fetch_tournament_list_resilient(
-            api_module, force_list_refresh,
+            api_module, force_refresh=False,
         )
 
         # Classic has been down for extended periods while tokens remain valid.
@@ -3388,25 +3439,20 @@ def _load_main_content(
             api_key = selected_api_name.replace(" ", "_")
             st.session_state.selected_api = selected_api_name
             st.session_state.selected_api_widget = selected_api_name
-            cache_age = _newest_persisted_age_hours(api_key, fetch_iv)
-            force_list_refresh = cache_age is not None and cache_age >= max_age_hours
             all_tournaments, list_source = _fetch_tournament_list_resilient(
-                api_module, force_list_refresh,
+                api_module, force_refresh=False,
             )
         
         if not all_tournaments:
+            cache_age = _newest_persisted_age_hours(api_key, fetch_iv)
             age_label = "none" if cache_age is None else f"{cache_age:.1f}h"
             st.error(
                 "Failed to retrieve tournament data. The on-disk session "
-                f"cache and live API both returned empty (elo parquet age={age_label}, "
-                f"force_refresh={force_list_refresh}). Check FFBRIDGE_CACHE_DIR and "
-                "outbound access to the selected FFBridge API."
+                f"cache and live API both returned empty (elo parquet age={age_label}). "
+                "Check FFBRIDGE_CACHE_DIR and outbound access to the selected FFBridge API."
             )
             return
     _load_debug_log(f"tournament list ready ({len(all_tournaments)} tournaments, source={list_source})")
-    list_fallback_note = ""
-    if list_source == "disk" and force_list_refresh:
-        list_fallback_note = "live API refresh returned empty; using disk tournament list"
 
     n_tournaments = len(all_tournaments)
     prev_api_key = st.session_state.get("_ffbridge_loaded_api_key")
@@ -3417,24 +3463,29 @@ def _load_main_content(
             flush=True,
         )
         load_ffbridge_elo_dataset.clear()
-    rebuild, rebuild_reason = _needs_elo_rebuild(
-        api_key, fetch_iv, n_tournaments, all_tournaments, max_age_hours,
-    )
-    _load_debug_log(f"elo dataset path: rebuild={rebuild} reason={rebuild_reason or 'none'}")
-    if rebuild:
-        print(f"[ffbridge] rebuilding Elo dataset: {rebuild_reason}", flush=True)
+    builder_note = ""
+    unusable = _elo_files_unusable(api_key, fetch_iv)
+    if unusable:
+        # Nothing to show yet: only this visitor has to wait for a build in the page.
+        print(f"[ffbridge] rebuilding Elo dataset: {unusable}", flush=True)
         load_ffbridge_elo_dataset.clear()
-        with st.spinner(f"Refreshing Elo ratings ({rebuild_reason})…"):
+        with st.spinner(f"Refreshing Elo ratings ({unusable})…"):
             dataset = compute_and_persist_elo_dataset(
                 api_module, all_tournaments, api_key, fetch_iv, show_progress=True,
             )
     else:
+        rebuild, rebuild_reason = _needs_elo_rebuild(
+            api_key, fetch_iv, n_tournaments, all_tournaments, max_age_hours,
+        )
+        _load_debug_log(f"elo dataset path: rebuild={rebuild} reason={rebuild_reason or 'none'}")
+        if rebuild and _build_elo_beside_the_page(selected_api_name, max_age_hours):
+            builder_note = "newer results are being added and will show at one of your next clicks"
         # Load the full dataset once per process (shared across all sessions and
         # persisted to parquet). Both scratch and handicap Elo columns are stored;
         # the use_handicap-specific view is derived downstream.
         _load_debug_log("calling load_ffbridge_elo_dataset (cache_resource)")
         dataset = load_ffbridge_elo_dataset(
-            api_module, all_tournaments, api_key, fetch_iv, n_tournaments
+            api_module, all_tournaments, api_key, fetch_iv
         )
         # build_ffbridge_elo_parquets.py (or another process) may have replaced
         # the parquet since this process cached it; serve the newer build.
@@ -3447,7 +3498,7 @@ def _load_main_content(
             )
             load_ffbridge_elo_dataset.clear()
             dataset = load_ffbridge_elo_dataset(
-                api_module, all_tournaments, api_key, fetch_iv, n_tournaments
+                api_module, all_tournaments, api_key, fetch_iv
             )
         _load_debug_log("load_ffbridge_elo_dataset returned")
     st.session_state._ffbridge_loaded_api_key = api_key
@@ -3468,7 +3519,7 @@ def _load_main_content(
             n_tournaments=n_tournaments,
             processing_stats=processing_stats,
             result_rows=full_results_df.height,
-            list_fallback_note=list_fallback_note,
+            builder_note=builder_note,
         )
         + f" • {quality_summary}"
     )

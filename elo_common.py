@@ -16,6 +16,7 @@ import math
 import pathlib
 import sys
 import threading
+import time
 import html
 from datetime import datetime
 from importlib import metadata as importlib_metadata
@@ -981,6 +982,23 @@ def render_memory_sidebar_caption(st_module) -> None:
     from streamlitlib.streamlitlib import render_memory_sidebar_caption as _render
 
     _render(st_module)
+
+
+def replace_file(path: pathlib.Path, write) -> None:
+    """Let ``write`` make the file under another name and swap it in, so that nobody reads half a file."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        write(temporary)
+        for attempt in range(10):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:  # a reader has the old file open; on Windows drives that blocks the swap
+                if attempt == 9:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def get_cache_diagnostic_line(cache_dir_env_var: str = "FFBRIDGE_CACHE_DIR") -> str:
