@@ -19,16 +19,24 @@ BACK_LINK = "./"
 # (section title, [(anchor, question, answer markdown)])
 Section = Tuple[str, List[Tuple[str, str, str]]]
 
-_SCALE_ANSWER = (
-    "Ratings use a chess-style scale: **1500** is an average established player and every "
-    "**400** points is a large step. A player rated 400 above another is expected to score about "
-    "ten times as well head to head. The **Title** bands follow chess (IM from 2400, GM from 2500)."
-)
+# What 400 points of the shown scale mean at the table (test_elo_faq.py works it out from the scales).
+_400_POINTS = {
+    "brill": "An entrant who stands 400 above the field is expected to score about 53% against it.",
+    "acbl": "A pair whose two players both stand 400 above the field is expected to score about 56% against it.",
+    "ffbridge": "A pair whose two players both stand 400 above the field is expected to score about 54% against it.",
+}
+
+
+def _common_rating(app: str) -> List[Tuple[str, str, str]]:
+    return [("what-is-elo", "What is an Elo rating, and what does my number mean?",
+             "An Elo rating measures how well you score against the strength of the players you meet. "
+             "Ratings use a chess-style scale: **1500** is an average established player, and **400** points are a "
+             "large step, from an average player to one better than about five in six. " + _400_POINTS[app]
+             + " The **Title** bands follow chess (IM from 2400, GM from 2500)."),
+            *_COMMON_RATING]
+
 
 _COMMON_RATING: List[Tuple[str, str, str]] = [
-    ("what-is-elo", "What is an Elo rating, and what does my number mean?",
-     "An Elo rating measures how well you score against the strength of the players you meet. "
-     + _SCALE_ANSWER),
     ("how-calculated", "How is my rating calculated?",
      "Events are replayed in date order. After each one, your rating moves by how your result "
      "compared with what was expected against that field's ratings. A good result against a strong "
@@ -59,7 +67,7 @@ _RANK_DIFFERS_GENERIC = (
 )
 
 _BRILL: List[Section] = [
-    ("Ratings", _COMMON_RATING + [
+    ("Ratings", _common_rating("brill") + [
         ("imp-as-mp", "Why do IMP events count by matchpoint percentage?",
          "Every board is scored as a matchpoint percentage against the other tables, so IMP and "
          "matchpoint events land on one common scale. **Avg_IMP** is shown as well for IMP results."),
@@ -198,7 +206,7 @@ _BRILL: List[Section] = [
 ]
 
 _ACBL: List[Section] = [
-    ("Ratings", _COMMON_RATING + [
+    ("Ratings", _common_rating("acbl") + [
         ("start-rating", "Where does a new player's first rating come from?",
          "From their ACBL masterpoints at the time, so a newcomer with many masterpoints starts higher "
          "than a beginner. After that, only results move the rating."),
@@ -278,7 +286,7 @@ _ACBL: List[Section] = [
 ]
 
 _FFBRIDGE: List[Section] = [
-    ("Ratings", _COMMON_RATING + [
+    ("Ratings", _common_rating("ffbridge") + [
         ("scratch-handicap", "What is the difference between Scratch and Handicap?",
          "**Scratch** uses the raw percentage. **Handicap** uses the percentage after the handicap "
          "the tournament applies. Each gives its own rating."),
@@ -319,8 +327,8 @@ _FFBRIDGE: List[Section] = [
          "play against every real table of the board, so the figure measures Morty's bidding with ordinary play, and "
          "there are no opening leads. Its rating is the one at which its expected results against those fields' "
          "ratings match its real ones. It never changes anyone else's rating or rank; its rank, in parentheses, is the "
-         "place it would hold. It has no handicap, and it plays its own 2/1 GIB-style system, not SEF. The sample is "
-         "small (about 100 sessions), so its range is wide."),
+         "place it would hold. It has no handicap, and it plays its own 2/1 GIB-style system, not SEF. The page names "
+         "the number of sessions and the range of the rating beside it."),
         ("psych-and-wrong-bids", "Why are there no psych-bid or off-system figures here, as on Brill?",
          "FFBridge results record the final contract but not the auction, so there is no way to see which calls "
          "were made. The Brill app has those figures because Brill publishes every auction."),

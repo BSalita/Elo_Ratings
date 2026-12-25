@@ -28,6 +28,16 @@ class FaqNumberTests(unittest.TestCase):
         shown = elo_brill.acbl_shown(1500 + gap) - elo_brill.acbl_shown(1500)
         self.assertIn(f"about {round(shown, -1):.0f} points of the ACBL page", answer)
 
+    def test_what_400_points_mean(self) -> None:
+        # Rating points behind 400 shown points. FFBridge shows twice the rating it calculates with.
+        for app, gap in (("brill", elo_brill.DISPLAY_SCALE[1]),
+                         ("acbl", acbl_display_scale.display_scale("club", "player")[1]),
+                         ("ffbridge", ffbridge_display_scale.display_scale("scratch")[1] / 2)):
+            expected = 100 * calculate_expected_score(1500 + gap, 1500)
+            answer = _answer(app, "what-is-elo")
+            self.assertIn(f"about {expected:.0f}% against it", answer)
+            self.assertNotIn("ten times", answer)
+
 
 if __name__ == "__main__":
     unittest.main()
