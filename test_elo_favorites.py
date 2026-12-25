@@ -318,6 +318,36 @@ class FfbridgeGoldenRowTests(unittest.TestCase):
         self.assertEqual(table.get_column("Pair_ID").to_list(), ["B", "C", "A"])
         self.assertEqual(table.get_column("Quality_Rank").to_list(), [2, 3, 1])
 
+    def test_a_title_belongs_to_the_number_beside_it(self) -> None:
+        bands = ((2600, "SGM"), (2500, "GM"), (2400, "IM"), (2300, "FM"), (2200, "CM"), (2000, "Expert"),
+                 (1800, "Advanced"), (1600, "Intermediate"), (1400, "Novice"), (0, "Beginner"))
+        rows = []
+        for number, (elo, games) in enumerate(((2700.0, 10), (2450.0, 60), (1900.0, 200), (1500.0, 40), (1100.0, 12))):
+            for game in range(games):
+                rows.append({
+                    "pair_id": f"{2 * number}_{2 * number + 1}", "pair_name": f"Pair {number}",
+                    "player1_id": str(2 * number), "player2_id": str(2 * number + 1),
+                    "player1_name": f"A{number}", "player2_name": f"B{number}",
+                    "scratch_pair_elo": elo, "handicap_pair_elo": elo + 400,
+                    **{f"player{seat}_{kind}_elo_after": elo + (400 if kind == "handicap" else 0)
+                       for seat in (1, 2) for kind in ("scratch", "handicap")},
+                    "Club_Scratch_Pct": None, "Club_Handicap_Pct": None,
+                    "National_Scratch_Pct": 50.0, "National_Handicap_Pct": 55.0,
+                    "iv_bonus": 0.0, "score_status": "official",
+                    "date": f"{2020 + game // 336}-{1 + game // 28 % 12:02d}-{1 + game % 28:02d}",
+                })
+        results = pl.DataFrame(rows, schema_overrides={"Club_Scratch_Pct": pl.Float64, "Club_Handicap_Pct": pl.Float64})
+        for run, column in ((run_top_players_favorite, "Player_Elo"), (run_top_pairs_favorite, "Pair_Elo")):
+            scratch, _sql, _anchor = run(results, top_n=20, min_games=5, prior_sessions=50)
+            for row in scratch.to_dicts():
+                self.assertEqual(row["Title"], next(name for low, name in bands if row[column] >= low), row)
+            # The Handicap list names the same scratch title, whatever the handicap number.
+            handicap, _sql, _anchor = run(results, top_n=20, min_games=5, prior_sessions=50, use_handicap=True)
+            identity = "Player_ID" if column == "Player_Elo" else "Pair_ID"
+            self.assertEqual(
+                dict(zip(handicap[identity], handicap["Scratch_Title"])), dict(zip(scratch[identity], scratch["Title"]))
+            )
+
     def test_ffbridge_meta_kind(self) -> None:
         meta = ffbridge_favorites_meta(
             rating_type="Players",
