@@ -19,6 +19,7 @@ import uvicorn
 
 import acbl_api_server as server
 import brill_api
+import elo_favorites
 import ffbridge_report_service
 from test_brill_api import _dataset
 from test_ffbridge_player_history_sql import _history_frame
@@ -129,6 +130,14 @@ class SqlLimitTests(unittest.TestCase):
         self.assertGreaterEqual(waiting.json()["question_running_seconds"], 0.3)
         free = self._health()
         self.assertEqual((free.status_code, free.json()["question_running_seconds"]), (200, 0.0))
+
+
+class LimitTests(unittest.TestCase):
+    def test_the_limit_leaves_room_for_the_longest_prepared_list(self) -> None:
+        """The longest one took 18 seconds for a quarter of the table beside other work. The first load of the club file
+        (2 minutes) and a stopped question together are no reason for /health to answer 503."""
+        self.assertGreaterEqual(elo_favorites.DEFAULT_SQL_TIMEOUT_S, 4 * 18)
+        self.assertLessEqual(120 + elo_favorites.DEFAULT_SQL_TIMEOUT_S, server.DEFAULT_BLOCKED_AFTER_S)
 
 
 class OtherServicesTests(unittest.TestCase):

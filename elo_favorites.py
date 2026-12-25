@@ -19,9 +19,10 @@ import polars as pl
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 DUCKDB_THREADS = 8
-# A caller's SQL is stopped after this many seconds.
+# A caller's SQL is stopped after this many seconds. Chat tools send the prepared lists as SQL, too, and the longest
+# one can take more than a minute beside other work.
 SQL_TIMEOUT_ENV = "ELO_SQL_TIMEOUT_S"
-DEFAULT_SQL_TIMEOUT_S = 60
+DEFAULT_SQL_TIMEOUT_S = 120
 
 MACRO_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
