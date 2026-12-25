@@ -31,6 +31,14 @@ def test_player_field_residuals():
     assert r["Y2"]["lead_vs_field"] is None                         # W never leads here
 
 
+def test_the_rows_of_all_seats_are_never_built_whole(monkeypatch):
+    """Four rows a board for players, two for pairs: 30 million for all sessions, 7 GB when built as one frame."""
+    seen, real = [], q._quality_aggregates
+    monkeypatch.setattr(q, "_quality_aggregates", lambda frame, column: seen.append(type(frame)) or real(frame, column))
+    assert q.build_player_sidecar(boards()).height == 16 and q.build_pair_sidecar(boards()).height == 8
+    assert seen == [pl.LazyFrame, pl.LazyFrame]
+
+
 def test_min_boards():
     s = q.build_player_sidecar(boards(10))
     assert s["decl_vs_field"].is_null().all()

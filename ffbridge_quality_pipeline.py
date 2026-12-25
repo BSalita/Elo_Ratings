@@ -1286,11 +1286,12 @@ def _field_aggs(columns: Sequence[str]) -> list[pl.Expr]:
     return out
 
 
-def _quality_aggregates(frame: pl.DataFrame, id_column: str) -> pl.DataFrame:
+def _quality_aggregates(frame: pl.DataFrame | pl.LazyFrame, id_column: str) -> pl.DataFrame:
+    frame = frame.lazy()
     return (
         frame.group_by(id_column)
         .agg(
-            *_field_aggs(frame.columns),
+            *_field_aggs(frame.collect_schema().names()),
             pl.len().cast(pl.UInt32).alias("Board_Rows"),
             pl.col("session_id").n_unique().cast(pl.UInt32).alias("Sessions"),
             pl.col("_par_suit_hit").cast(pl.Float64).mean().alias("par_suit_rate"),
@@ -1324,7 +1325,18 @@ def _quality_aggregates(frame: pl.DataFrame, id_column: str) -> pl.DataFrame:
             _rank_desc("dd_tricks_diff_avg", "DD_Tricks_Diff_Rank"),
         )
         .sort(id_column)
+        .collect(engine="streaming")
     )
+
+
+def _board_rows_to_aggregate(board_quality: pl.DataFrame, other_ids: Sequence[str]) -> pl.LazyFrame:
+    """The boards without their labels and ``other_ids``, with the figures against the field.
+
+    One board gives four rows for players and two for pairs, 30 million for all sessions. As a lazy frame they are
+    made and counted block by block; built whole they took 7 GB for some seconds.
+    """
+    unused = ["board_id", "group_id", "team_id", "Date", *other_ids]
+    return _with_field_residuals(_without_deal_mismatch(board_quality.drop(unused, strict=False))).lazy()
 
 
 def _lead_exprs(on_lead: pl.Expr) -> list[pl.Expr]:
@@ -1341,10 +1353,10 @@ def _lead_exprs(on_lead: pl.Expr) -> list[pl.Expr]:
 
 def build_player_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
     """Per-player quality metrics; Deal_Mismatch rows count for nothing."""
-    board_quality = _with_field_residuals(_without_deal_mismatch(board_quality))
+    board_rows = _board_rows_to_aggregate(board_quality, ["Pair_ID_NS", "Pair_ID_EW"])
     appearances = pl.concat(
         [
-            board_quality.select(
+            board_rows.select(
                 pl.col(f"Player_ID_{seat}").alias("player_id"),
                 "session_id",
                 pl.when(pl.col("Pair_Declarer_Direction") == ("NS" if seat in "NS" else "EW"))
@@ -1384,10 +1396,10 @@ def build_player_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
 
 def build_pair_sidecar(board_quality: pl.DataFrame) -> pl.DataFrame:
     """Per-pair quality metrics; Deal_Mismatch rows count for nothing."""
-    board_quality = _with_field_residuals(_without_deal_mismatch(board_quality))
+    board_rows = _board_rows_to_aggregate(board_quality, [f"Player_ID_{seat}" for seat in SEATS])
     appearances = pl.concat(
         [
-            board_quality.select(
+            board_rows.select(
                 pl.col(pair_column).alias("pair_id"),
                 "session_id",
                 pl.when(pl.col("Pair_Declarer_Direction") == side)
