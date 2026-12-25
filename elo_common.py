@@ -681,8 +681,8 @@ def coerce_bool(raw: object) -> bool:
 
 
 # ACBL leaderboard skill gate (field-independent Skill_Z).
-# Tournament 0.0 drops Thomas-class Latest spikes. Club 0.7 drops Zubatch-class
-# local inflation. <= SKILL_GATE_DISABLED shows everyone.
+# Tournament 0.0 drops short-lived peaks of the latest rating. Club 0.7 drops ratings
+# won in weak local games. <= SKILL_GATE_DISABLED shows everyone.
 SKILL_GATE_DISABLED = -90.0
 SKILL_GATE_DEFAULT_TOURNAMENT_Z = 0.0
 SKILL_GATE_DEFAULT_CLUB_Z = 0.7

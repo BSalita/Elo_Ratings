@@ -2062,8 +2062,8 @@ def main():
             help=(
                 "Hide players/pairs whose field-independent Skill_Z "
                 "(card play + par bidding) is below the threshold. "
-                "Tournament default 0.0 drops Thomas-class last-board spikes. "
-                "Club default 0.7 drops Zubatch-class local inflation. "
+                "Tournament default 0.0 drops short-lived peaks. "
+                "Club default 0.7 drops ratings won in weak local games. "
                 "Uncheck to show the raw Elo list."
             ),
         )

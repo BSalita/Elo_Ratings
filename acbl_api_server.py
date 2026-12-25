@@ -2116,8 +2116,8 @@ def acbl_report(
         None, ge=-100.0, le=5.0,
         description="Elite skill gate on field-independent Skill_Z (card play + "
                     "par bidding over the qualifying pool). Omitted: 0.0 for "
-                    "tournament (drops Thomas-class spikes), 0.7 for club "
-                    "(drops Zubatch-class local inflation). Higher = stricter. "
+                    "tournament (drops short-lived peaks), 0.7 for club "
+                    "(drops ratings won in weak local games). Higher = stricter. "
                     "Set <= -90 to disable.",
     ),
     player_name: str | None = Query(None),
