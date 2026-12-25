@@ -1919,6 +1919,8 @@ def run_elo_sql(
             )
         with sql_time_limit(con):
             table, generated_sql = run_sql(con, cleaned, fav_meta, max_rows=row_limit)
+    except duckdb.Error as exc:
+        raise ValueError(str(exc)) from exc
     finally:
         con.close()
     truncated = table.height > row_limit

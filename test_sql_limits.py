@@ -164,6 +164,8 @@ class OtherServicesTests(unittest.TestCase):
                         f"SELECT r.range AS n FROM (SELECT 1 FROM self LIMIT 1), range({rows}) r"
                     )
                     self.assertEqual((answer["row_count"], answer["truncated"]), (200, left_out))
+                with self.assertRaisesRegex(ValueError, "no_such_column"):  # HTTP 422 with DuckDB's message
+                    ffbridge_report_service.run_elo_sql("SELECT no_such_column FROM self")
         self.assertIn("stopped after 1 seconds", message)
 
     def test_brill(self) -> None:
