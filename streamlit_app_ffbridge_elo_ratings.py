@@ -2625,7 +2625,7 @@ def _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4) -> None:
     # Display tables
     if rating_type == "Players":
         if not results_df.is_empty():
-            top_players = ranking.head(top_n)
+            top_players = ranking
             if "Quality_Rank" in top_players.columns:
                 st.caption(
                     f"Quality data through {ctx['quality_status']['cutoff']}."
@@ -2670,6 +2670,7 @@ def _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4) -> None:
                     )
                 except ValueError as exc:
                     st.warning(str(exc))
+                top_players = top_players.head(top_n)  # a search looks through the whole ranking, so it comes first
                 top_players, replay_infos = _place_replay_robots(
                     top_players, top_n=int(top_n), use_handicap=use_handicap,
                     identity_search=bool(str(name_filter or "").strip() or str(player_number_filter or "").strip()),
@@ -2846,17 +2847,18 @@ def _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4) -> None:
                 else:
                     if player_number_filter and player_number_filter.strip():
                         st.info(
-                            f"No players match player number '{player_number_filter.strip()}'."
+                            f"No players with {min_games} or more games match player number "
+                            f"'{player_number_filter.strip()}'."
                         )
                     elif name_filter and name_filter.strip():
-                        st.info(f"No players match the name filter '{name_filter}'.")
+                        st.info(f"No players with {min_games} or more games match the name filter '{name_filter}'.")
                     else:
                         st.info(f"No players match the minimum requirement of {min_games} games.")
             else:
                 st.info(f"No players match the minimum requirement of {min_games} games.")
     else:
         if not results_df.is_empty():
-            top_pairs = ranking.head(top_n)
+            top_pairs = ranking
             if "Quality_Rank" in top_pairs.columns:
                 st.caption(
                     f"Quality data through {ctx['quality_status']['cutoff']}."
@@ -2894,6 +2896,7 @@ def _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4) -> None:
                     )
                 except ValueError as exc:
                     st.warning(str(exc))
+                top_pairs = top_pairs.head(top_n)  # a search looks through the whole ranking, so it comes first
 
                 if not top_pairs.is_empty():
                     st.caption("Click a row to view pair's tournament history")
@@ -3025,10 +3028,11 @@ def _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4) -> None:
                 else:
                     if player_number_filter and player_number_filter.strip():
                         st.info(
-                            f"No pairs include player number '{player_number_filter.strip()}'."
+                            f"No pairs with {min_games} or more games include player number "
+                            f"'{player_number_filter.strip()}'."
                         )
                     elif name_filter and name_filter.strip():
-                        st.info(f"No pairs match the name filter '{name_filter}'.")
+                        st.info(f"No pairs with {min_games} or more games match the name filter '{name_filter}'.")
                     else:
                         st.info(f"No pairs match the minimum requirement of {min_games} games.")
             else:

@@ -1,4 +1,4 @@
-"""The FFBridge page itself, run by Streamlit's test runner: its ranking and the cards above it."""
+"""The FFBridge page itself, run by Streamlit's test runner: its ranking, the cards above it and the search."""
 from __future__ import annotations
 
 import re
@@ -26,6 +26,7 @@ def _results() -> pl.DataFrame:
     for couple in range(301):
         few = couple == 300
         first, second = str(2 * couple + 1), str(2 * couple + 2)
+        first_name = "Zoe Lastplace" if couple == 299 else f"Player {int(first):03d}"
         for game in range(10 if few else 60):
             # The rating falls from game to game, so the average rating is above the latest one.
             elo = 3100.0 if few else 1900.0 - couple - game
@@ -34,9 +35,9 @@ def _results() -> pl.DataFrame:
                 "date": f"2026-{1 + game // 28:02d}-{1 + game % 28:02d}",
                 "tournament_id": str(1000 + game), "tournament_name": "Game", "series_id": 3, "team_id": f"{couple}",
                 "club_code": "1", "club_name": "Club",
-                "player1_id": first, "player1_name": f"Player {int(first):03d}",
+                "player1_id": first, "player1_name": first_name,
                 "player2_id": second, "player2_name": f"Player {int(second):03d}",
-                "pair_id": f"{first}_{second}", "pair_name": f"Player {int(first):03d} - Player {int(second):03d}",
+                "pair_id": f"{first}_{second}", "pair_name": f"{first_name} - Player {int(second):03d}",
                 "player1_scratch_elo_after": elo, "player2_scratch_elo_after": elo - 0.4,
                 "player1_handicap_elo_after": handicap, "player2_handicap_elo_after": handicap,
                 "scratch_pair_elo": elo, "handicap_pair_elo": handicap,
@@ -103,6 +104,15 @@ class FfbridgePageTests(unittest.TestCase):
     def test_the_cards_describe_the_pairs_on_the_list(self) -> None:
         self._check("Pairs", "Scratch", 301, "Pair_Elo")
         self._check("Pairs", "Handicap", 40, "HC_Pair_Elo")
+
+    def test_a_search_looks_through_the_whole_ranking(self) -> None:
+        for rating_type, column, found in (("Players", "Player_ID", "599"), ("Pairs", "Pair_ID", "599_600")):
+            page = self._open(rating_type)
+            page.text_input(key="elo_player_query").set_value("Zoe Lastplace").run()
+            self.assertEqual([error.value for error in page.exception], [])
+            shown = page.session_state["display_df"]
+            self.assertEqual(shown[column].to_list(), [found])
+            self.assertGreater(shown["Rank"][0], 250)
 
 
 if __name__ == "__main__":
