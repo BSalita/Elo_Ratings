@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import gc
 import json
 import os
@@ -2046,7 +2047,51 @@ def _replay_robot_note(replay_ids: tuple[str, ...], *, rating_type: str, identit
     return None
 
 
+# Finished lists, each with the time when it was last asked for. Nearly every visitor opens the same one.
+_KEPT_REPORTS: dict[tuple, dict] = {}
+_KEPT_REPORTS_LOCK = _threading.Lock()
+MAX_KEPT_REPORTS = 20
+MAX_KEPT_REPORT_ROWS = 1000
+
+
+def _report_file_stamps() -> tuple:
+    """The files a list is made from, each with its time: after a new file every list is worked out again."""
+    files = [*DATA_ROOT.glob("acbl_*"), acbl_shadows.data_dir(DATA_ROOT) / "ratings.json"]
+    return tuple(sorted((str(path), path.stat().st_mtime_ns) for path in files if path.is_file()))
+
+
+def _keep_finished_reports(report):
+    """Answer a question that somebody asked before from the kept lists, without waiting for the running one.
+
+    Who asks for a list that is being worked out gets that one. ``perf`` of a kept answer has the source
+    "kept answer" and, like ``started_at`` and ``ended_at``, the times of its making.
+    """
+
+    @functools.wraps(report)
+    def answer(**choices) -> dict:
+        # "Last 1 year" is another list tomorrow.
+        today = date.today() if choices["date_range"] else None
+        question = (today, _report_file_stamps(), tuple(sorted(choices.items())))
+        kept = _KEPT_REPORTS.get(question)
+        if kept is None:
+            with _KEPT_REPORTS_LOCK:  # who asks for the same list meanwhile gets this one
+                kept = _KEPT_REPORTS.get(question)
+                if kept is None:
+                    finished = report(**choices)
+                    if len(finished["rows"]) <= MAX_KEPT_REPORT_ROWS:
+                        while len(_KEPT_REPORTS) >= MAX_KEPT_REPORTS:
+                            del _KEPT_REPORTS[min(_KEPT_REPORTS, key=lambda q: _KEPT_REPORTS[q]["asked"])]
+                        _KEPT_REPORTS[question] = {"answer": finished, "asked": time.perf_counter()}
+                    return finished
+        kept["asked"] = time.perf_counter()
+        finished = kept["answer"]
+        return {**finished, "perf": {**finished["perf"], "source": "kept answer"}, "server": _server_runtime_info()}
+
+    return answer
+
+
 @app.get("/acbl/report")
+@_keep_finished_reports
 def acbl_report(
     club_or_tournament: str = Query(..., pattern="^(club|tournament)$"),
     rating_type: str = Query(..., pattern="^(Players|Pairs)$"),
