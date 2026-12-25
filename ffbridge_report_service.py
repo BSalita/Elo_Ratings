@@ -1921,7 +1921,8 @@ def run_elo_sql(
             table, generated_sql = run_sql(con, cleaned, fav_meta, max_rows=row_limit)
     finally:
         con.close()
-    if table.height > row_limit:
+    truncated = table.height > row_limit
+    if truncated:
         table = table.head(row_limit)
     if "_prior_anchor" in table.columns:
         table, _anchor = _drop_prior_anchor(table)
@@ -1929,6 +1930,7 @@ def run_elo_sql(
         "rows": table.to_dicts() if not table.is_empty() else [],
         "generated_sql": generated_sql,
         "row_count": table.height,
+        "truncated": truncated,
         "rating": rating,
         "score": score,
         "filtered_result_rows": results_df.height,

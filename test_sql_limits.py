@@ -1,6 +1,6 @@
 """One caller's SQL question ends after a time limit, on all three Elo services. On the ACBL service it
 also brings at most 10,000 rows into memory, and /health says so when a question has been running for too
-long."""
+long. An answer that leaves out rows says so."""
 
 from __future__ import annotations
 
@@ -106,6 +106,19 @@ class SqlLimitTests(unittest.TestCase):
         self.assertEqual([row["n"] for row in rows], list(range(199_999, 189_999, -1)))
         self.assertLessEqual(heights[0], server.MAX_ACBL_SQL_ROWS + 1)
 
+    def test_the_answer_says_when_rows_are_left_out(self) -> None:
+        for rows, left_out in ((9_999, False), (10_000, False), (10_001, True)):
+            answer = self._sql(f"SELECT r.range AS n FROM self, range({rows}) r WHERE session_id = 'a'").json()
+            self.assertEqual((answer["row_count"], answer["truncated"]), (min(rows, 10_000), left_out))
+
+    def test_a_rating_that_the_files_do_not_hold_is_refused(self) -> None:
+        for path, extra in (("report", {}), ("detail", {"pair_ids": "1-2"})):
+            for rating in ("Expected Rating", "no such rating"):
+                answer = requests.get(f"{self.url}/acbl/{path}", timeout=120, params={
+                    "club_or_tournament": "tournament", "rating_type": "Pairs", "elo_rating_type": rating, **extra})
+                self.assertEqual(answer.status_code, 422, (path, rating, answer.text))
+                self.assertIn("valid: ['Current Rating (End of Session)'", answer.json()["detail"])
+
     def test_health_fails_when_a_question_runs_too_long(self) -> None:
         self.assertEqual(self._health().json()["status"], "ok")
         with patch.dict(os.environ, {"ACBL_BLOCKED_AFTER_S": "0.2"}), server._REPORT_LOCK:
@@ -146,6 +159,11 @@ class OtherServicesTests(unittest.TestCase):
                     patch.object(ffbridge_report_service, "compute_clone_ratings",
                                  lambda df, score: ffbridge_report_service.empty_clone_ratings()):
                 message = self._stopped(lambda: ffbridge_report_service.run_elo_sql(ENDLESS))
+                for rows, left_out in ((200, False), (201, True)):
+                    answer = ffbridge_report_service.run_elo_sql(
+                        f"SELECT r.range AS n FROM (SELECT 1 FROM self LIMIT 1), range({rows}) r"
+                    )
+                    self.assertEqual((answer["row_count"], answer["truncated"]), (200, left_out))
         self.assertIn("stopped after 1 seconds", message)
 
     def test_brill(self) -> None:

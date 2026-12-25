@@ -7,6 +7,7 @@ from unittest.mock import patch
 import polars as pl
 from streamlit.testing.v1 import AppTest
 
+import acbl_api_server
 import streamlit_app_acbl_elo_ratings as app
 
 
@@ -77,6 +78,24 @@ class AcblPageTests(unittest.TestCase):
         self.assertEqual(self.asked[-1]["min_skill_z"], 0.7)
         page.radio(key="event_type").set_value("Tournament").run()
         self.assertEqual(self.asked[-1]["min_skill_z"], 0.4)
+
+    def test_every_offered_rating_is_in_the_files(self) -> None:
+        for rating_type in ("Players", "Pairs"):
+            page = self._open(rating=rating_type)
+            offered = page.selectbox(key="elo_rating_type").options
+            self.assertEqual(len(offered), 4)
+            for rating in offered:
+                self.assertTrue(acbl_api_server.get_elo_column_names(rating)["pair_ns"].startswith("Elo_R_NS"))
+
+    def test_a_query_answer_without_all_rows_says_so(self) -> None:
+        page = self._open()
+        page.session_state["show_sql_query"] = page.session_state["enable_custom_queries"] = True
+        page.run()
+        for truncated in (False, True):
+            with patch.object(app, "_fetch_remote_sql", return_value=(pl.DataFrame({"n": [1]}), "SELECT", truncated)):
+                page.text_input(key="sql_query_text_input").set_value(f"SELECT {int(truncated)} AS n FROM self").run()
+            self.assertEqual([error.value for error in page.exception], [])
+            self.assertEqual(any("has more rows" in box.value for box in page.warning), truncated)
 
     def test_the_link_opens_the_same_gate(self) -> None:
         for event, gate in (("Club", 0.7), ("Club", 0.0), ("Tournament", 0.7), ("Tournament", 0.0)):

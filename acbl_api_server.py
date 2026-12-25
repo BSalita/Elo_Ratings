@@ -575,8 +575,6 @@ def acbl_favorites_meta(
     Display_Mean / Display_SD: the frozen display scale of the event type and entity (acbl_display_scale)."""
     elo_cols = get_elo_column_names(elo_rating_type)
     player_pattern = elo_cols.get("player_pattern")
-    if rating_type == "Players" and not player_pattern:
-        raise ValueError(f"Player ratings not available for {elo_rating_type}")
 
     def player_col(pos: str) -> str:
         if player_pattern:
@@ -1208,18 +1206,21 @@ def _teardown_self_view(con: duckdb.DuckDBPyConnection) -> None:
             pass
 
 
+# The ratings a list can be made from, and how the files name them (Elo_R_N_Before, Elo_R_NS_Before, ...).
+# Elo_E_NS and Elo_E_EW are no ratings: they hold the share of the matchpoints expected on the board.
+_ELO_RATING_SUFFIXES = {
+    "Current Rating (End of Session)": "",
+    "Rating at Start of Session": "_Before",
+    "Rating at Event Start": "_EventStart",
+    "Rating at Event End": "_EventEnd",
+}
+
+
 def get_elo_column_names(elo_rating_type: str) -> dict:
-    if elo_rating_type == "Current Rating (End of Session)":
-        return {"player_pattern": "Elo_R_{pos}", "pair_ns": "Elo_R_NS", "pair_ew": "Elo_R_EW"}
-    if elo_rating_type == "Rating at Start of Session":
-        return {"player_pattern": "Elo_R_{pos}_Before", "pair_ns": "Elo_R_NS_Before", "pair_ew": "Elo_R_EW_Before"}
-    if elo_rating_type == "Rating at Event Start":
-        return {"player_pattern": "Elo_R_{pos}_EventStart", "pair_ns": "Elo_R_NS_EventStart", "pair_ew": "Elo_R_EW_EventStart"}
-    if elo_rating_type == "Rating at Event End":
-        return {"player_pattern": "Elo_R_{pos}_EventEnd", "pair_ns": "Elo_R_NS_EventEnd", "pair_ew": "Elo_R_EW_EventEnd"}
-    if elo_rating_type == "Expected Rating":
-        return {"player_pattern": None, "pair_ns": "Elo_E_Pair_NS", "pair_ew": "Elo_E_Pair_EW"}
-    return {"player_pattern": "Elo_R_{pos}", "pair_ns": "Elo_R_NS", "pair_ew": "Elo_R_EW"}
+    if elo_rating_type not in _ELO_RATING_SUFFIXES:
+        raise ValueError(f"Unknown elo_rating_type {elo_rating_type!r}; valid: {list(_ELO_RATING_SUFFIXES)}")
+    suffix = _ELO_RATING_SUFFIXES[elo_rating_type]
+    return {"player_pattern": "Elo_R_{pos}" + suffix, "pair_ns": "Elo_R_NS" + suffix, "pair_ew": "Elo_R_EW" + suffix}
 
 
 def _required_columns_for_mode(rating_type: str, elo_rating_type: str) -> list[str]:
@@ -2485,12 +2486,14 @@ def acbl_sql(
             finally:
                 _teardown_self_view(con)
                 _reset_duckdb_connection()
-            if result_df.height > MAX_ACBL_SQL_ROWS:
+            truncated = result_df.height > MAX_ACBL_SQL_ROWS
+            if truncated:
                 result_df = result_df.head(MAX_ACBL_SQL_ROWS)
             return {
                 "rows": result_df.to_dicts() if not result_df.is_empty() else [],
                 "generated_sql": generated_sql,
                 "row_count": result_df.height,
+                "truncated": truncated,
             }
         except HTTPException:
             raise
@@ -2621,6 +2624,8 @@ def acbl_detail(
             return response_payload
         except HTTPException:
             raise
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 

@@ -252,8 +252,11 @@ def _fetch_remote_report_table(
     raise RuntimeError(f"ACBL API request failed for {request_url}: unknown error")
 
 
-def _fetch_remote_sql(sql: str, ctx: dict) -> tuple[pl.DataFrame, str]:
-    """Run developer SQL against the API board-level DuckDB table ``self``."""
+def _fetch_remote_sql(sql: str, ctx: dict) -> tuple[pl.DataFrame, str, bool]:
+    """Run developer SQL against the API board-level DuckDB table ``self``.
+
+    Returns the rows, the query as it ran, and whether the service left out further rows.
+    """
     base_url = _acbl_api_base_url()
     if base_url is None:
         raise ValueError("ACBL_API_BASE_URL is not configured")
@@ -285,7 +288,11 @@ def _fetch_remote_sql(sql: str, ctx: dict) -> tuple[pl.DataFrame, str]:
         raise ValueError(response.json()["detail"])
     response.raise_for_status()
     payload = response.json()
-    return pl.DataFrame(payload.get("rows", []), infer_schema_length=None), str(payload.get("generated_sql") or sql)
+    return (
+        pl.DataFrame(payload.get("rows", []), infer_schema_length=None),
+        str(payload.get("generated_sql") or sql),
+        payload["truncated"],
+    )
 
 
 def _fetch_remote_detail_table(
@@ -822,7 +829,6 @@ _ELO_MOMENT_OPTIONS = (
     "Rating at Start of Session",
     "Rating at Event Start",
     "Rating at Event End",
-    "Expected Rating",
 )
 
 def _acbl_date_from_param(date_from: datetime | None) -> str | None:
@@ -1760,7 +1766,7 @@ def _acbl_report_panel() -> None:
                         if st.session_state.get('show_sql_query', False):
                             st.code(processed_query, language='sql')
                     
-                        result_df, processed_query = _fetch_remote_sql(
+                        result_df, processed_query, truncated = _fetch_remote_sql(
                             processed_query,
                             st.session_state.get("_acbl_sidebar_ctx") or {},
                         )
@@ -1773,6 +1779,8 @@ def _acbl_report_panel() -> None:
                         })
                     
                         st.success(f"✅ Query executed successfully! Returned {len(result_df)} rows.")
+                        if truncated:
+                            st.warning("The query has more rows; these are the first ones. Let the query count or add up.")
                     
                         # Display the result immediately
                         st.markdown("### 📊 Query Result")
@@ -1938,37 +1946,9 @@ def main():
         # Moving average days - not used anymore (Moving Avg disabled due to memory issues)
         moving_avg_days = 10  # Default value
         
-        # Elo rating type selector - filter options based on rating type
-        if rating_type == "Players":
-            # Players don't have Expected Rating (only individual player ratings)
-            elo_options = [
-                "Current Rating (End of Session)",
-                "Rating at Start of Session", 
-                "Rating at Event Start",
-                "Rating at Event End"
-            ]
-        else:  # Pairs
-            # Pairs have all rating types including Expected Rating
-            elo_options = [
-                "Current Rating (End of Session)",
-                "Rating at Start of Session", 
-                "Rating at Event Start",
-                "Rating at Event End",
-                "Expected Rating"
-            ]
-        
-        # Guard: if session state holds a value that is no longer valid for the
-        # current rating_type (e.g. Pairs->Players removes "Expected Rating"),
-        # reset to default so the widget doesn't raise.
-        if (
-            "elo_rating_type" in st.session_state
-            and st.session_state.elo_rating_type not in elo_options
-        ):
-            st.session_state.elo_rating_type = elo_options[0]
-
         elo_rating_type = st.selectbox(
             "Elo rating moment",
-            options=elo_options,
+            options=_ELO_MOMENT_OPTIONS,
             index=0,
             key="elo_rating_type",
             help="Choose timing of Elo analysis"
