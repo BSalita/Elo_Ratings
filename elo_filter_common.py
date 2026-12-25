@@ -288,6 +288,38 @@ def filter_fuzzy_text(
     return df.filter(pl.col(column).cast(pl.Utf8).is_in(matches))
 
 
+# Words that say nothing about which club is meant: 570 of 600 French club names have "bridge" in them.
+_COMMON_CLUB_WORDS = frozenset("bridge club cercle de du des d la le les l a et en sur".split())
+
+
+def _own_club_words(name: str) -> str:
+    return " ".join(word for word in normalize_fuzzy_text(name).split() if word not in _COMMON_CLUB_WORDS)
+
+
+def match_club_names(names: Sequence[str], query: str) -> tuple[str, list[str]]:
+    """Which clubs a query means, and how it was found: "exact", "part", "similar" or "none".
+
+    The same name comes first (accents, case and punctuation aside), then names that contain the query.
+    Only if there is neither, a typing mistake is assumed and the most similar name is taken. The words
+    that most clubs share don't count for that: "Bridge Club De Gap" is not "Bridge Club De La Seudre".
+    """
+    token = normalize_fuzzy_text(query)
+    if not token:
+        return "none", []
+    cleaned = {name: normalize_fuzzy_text(name) for name in names}
+    exact = [name for name, text in cleaned.items() if text == token]
+    if exact:
+        return "exact", sorted(exact)
+    part = [name for name, text in cleaned.items() if token in text]
+    if part:
+        return "part", sorted(part)
+    scores = {name: fuzzy_text_score(_own_club_words(name), _own_club_words(query)) for name in cleaned}
+    best = max(scores.values(), default=0.0)
+    if best < 0.72:
+        return "none", []
+    return "similar", sorted(name for name, score in scores.items() if score == best)
+
+
 def filter_normalized_substring(
     df: pl.DataFrame,
     *,

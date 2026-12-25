@@ -23,9 +23,9 @@ from elo_filter_common import (
     _ffbridge_index_helpers,
     stored_ffbridge_player_ids,
     filter_ffbridge_leaderboard,
-    filter_fuzzy_text,
     filter_normalized_substring,
     fuzzy_text_score,
+    match_club_names,
 )
 from clone_elo import compute_clone_ratings, empty_clone_ratings, register_clone_ratings
 import ffbridge_shadows
@@ -1240,6 +1240,28 @@ def score_provenance_counts(df: pl.DataFrame) -> Dict[str, Any]:
     }
 
 
+def club_match(results_df: pl.DataFrame, club: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Which clubs a club filter takes, for the filter itself and for the answer. None: no filter.
+
+    Looks at all clubs of the dataset, so a club without games in the chosen series or dates gives an
+    empty list and not another club.
+    """
+    token = (club or "").strip()
+    if not token or results_df.is_empty() or "club_name" not in results_df.columns:
+        return None
+    if token.isdigit():
+        return {"match": "code", "clubs": [token]}
+    names = results_df.select(pl.col("club_name").cast(pl.Utf8).drop_nulls().unique()).to_series().to_list()
+    match, clubs = match_club_names(names, token)
+    return {"match": match, "clubs": clubs}
+
+
+def club_note(results_df: pl.DataFrame, club: Optional[str], most: int = 20) -> Optional[Dict[str, Any]]:
+    """``club_match`` for an answer: how the clubs were found, how many, and the first names."""
+    found = club_match(results_df, club)
+    return found and {"match": found["match"], "count": len(found["clubs"]), "clubs": found["clubs"][:most]}
+
+
 def filter_results(
     results_df: pl.DataFrame,
     *,
@@ -1255,6 +1277,7 @@ def filter_results(
         raise ValueError(
             "Pass either tournament or tournament_contains, not both"
         )
+    clubs = club_match(results_df, club)
     df = results_df
     normalized_series_id = resolve_series_id(series_id)
     if normalized_series_id is not None and "series_id" in df.columns:
@@ -1280,8 +1303,8 @@ def filter_results(
             pl.col("club_code").cast(pl.Utf8).str.strip_chars().str.strip_chars_start("0")
             == (club.strip().lstrip("0") or "0")
         )
-    elif club and not df.is_empty() and "club_name" in df.columns:
-        df = filter_fuzzy_text(df, column="club_name", query=club)
+    elif clubs is not None:
+        df = df.filter(pl.col("club_name").cast(pl.Utf8).is_in(clubs["clubs"]))
     if (date_from or date_to) and not df.is_empty() and "date" in df.columns:
         session_day = pl.col("date").cast(pl.Utf8).str.slice(0, 10)
         if date_from:
@@ -1304,6 +1327,7 @@ def list_tournaments(
     """Discover canonical tournament names after optional club/date filters."""
     results_df, meta = load_results(api_key, fetch_iv)
     results_df = filter_valid_percentages(results_df)
+    clubs_taken = club_note(results_df, club)
     results_df = filter_results(
         results_df,
         club=club,
@@ -1337,6 +1361,7 @@ def list_tournaments(
         "tournaments": rows,
         "count": len(rows),
         "club": club,
+        "club_match": clubs_taken,
         "date_from": date_from,
         "date_to": date_to,
         "contains": contains,
@@ -1660,6 +1685,7 @@ def run_leaderboard_report(
     normalized_series_id = resolve_series_id(series_id)
     results_df, meta = load_results(api_key, fetch_iv)
     results_df = filter_valid_percentages(results_df)
+    clubs_taken = club_note(results_df, club)
     results_df = filter_results(
         results_df,
         series_id=normalized_series_id,
@@ -1762,6 +1788,7 @@ def run_leaderboard_report(
         "tournament": (tournament or "").strip() or None,
         "tournament_contains": (tournament_contains or "").strip() or None,
         "club": club,
+        "club_match": clubs_taken,
         "player_name": name_token or None,
         "player_number": number_token or None,
         "date_from": date_from,
@@ -1841,6 +1868,7 @@ def run_elo_sql(
     normalized_series_id = resolve_series_id(series_id)
     results_df, dataset_meta = load_results(api_key, fetch_iv)
     results_df = filter_valid_percentages(results_df)
+    clubs_taken = club_note(results_df, club)
     results_df = filter_results(
         results_df,
         series_id=normalized_series_id,
@@ -1886,6 +1914,7 @@ def run_elo_sql(
         "rating": rating,
         "score": score,
         "filtered_result_rows": results_df.height,
+        "club_match": clubs_taken,
         "dataset_built_at": dataset_meta.get("built_at"),
         "dataset_schema_version": ELO_DATASET_SCHEMA_VERSION,
     }

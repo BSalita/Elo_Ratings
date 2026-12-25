@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 import polars as pl
 
 import ffbridge_api_server
+import ffbridge_report_service as reports
 from ffbridge_report_service import (
     filter_results,
     report_rank_window,
@@ -165,6 +166,36 @@ class SharedFilterTests(unittest.TestCase):
         )
         self.assertEqual(resolve_series_id("Octpus"), 386)
         self.assertEqual(actual.height, 1)
+
+    CLUBS = ["Bridge Club De Grenoble", "BRIDGE CLUB DE GRENOBLÉ", "Bridge Club De Grasse", "Bridge Club De Granville",
+             "Grenoble Nord Bridge", "Bridge Club De Grenoble Sud", "Aix Set"]
+
+    def _clubs(self, query: str, **filters) -> set[str]:
+        source = pl.DataFrame({"club_name": self.CLUBS, "series_id": [3, 3, 386, 386, 386, 386, 386]})
+        return set(filter_results(source, club=query, **filters)["club_name"])
+
+    def test_a_clubs_own_name_brings_no_other_club(self) -> None:
+        self.assertEqual(self._clubs("Bridge Club De Grenoble"), set(self.CLUBS[:2]))
+        self.assertEqual(self._clubs("bridge club de grasse"), {"Bridge Club De Grasse"})
+
+    def test_a_part_of_the_name_brings_every_club_with_it(self) -> None:
+        self.assertEqual(self._clubs("grenoble"), {name for name in self.CLUBS if "gren" in name.lower()})
+
+    def test_a_typing_mistake_brings_the_most_similar_club(self) -> None:
+        self.assertEqual(self._clubs("Bridge Club De Grase"), {"Bridge Club De Grasse"})
+        self.assertEqual(self._clubs("Tennis Paris"), set())
+        self.assertEqual(self._clubs("Bridge Club De Gap"), set())  # a club that is not in the list
+
+    def test_a_club_without_games_in_the_series_is_not_replaced(self) -> None:
+        self.assertEqual(self._clubs("Bridge Club De Grenoble", series_id=386), set())
+
+    def test_the_answer_says_which_clubs_were_taken(self) -> None:
+        source = pl.DataFrame({"club_name": self.CLUBS})
+        self.assertEqual(reports.club_note(source, "Bridge Club De Grase"),
+                         {"match": "similar", "count": 1, "clubs": ["Bridge Club De Grasse"]})
+        self.assertEqual(reports.club_note(source, "grenoble", most=1),
+                         {"match": "part", "count": 4, "clubs": ["BRIDGE CLUB DE GRENOBLÉ"]})
+        self.assertIsNone(reports.club_note(source, None))
 
     def test_ffbridge_numeric_club_filters_on_club_code(self) -> None:
         source = pl.DataFrame(
