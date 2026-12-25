@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
+import elo_common
 import elo_ffbridge_lancelot as lancelot
 import streamlit_app_ffbridge_elo_ratings as app
 
@@ -43,6 +46,15 @@ class EloRebuildNeededTests(unittest.TestCase):
             all_tournaments=tournaments,
         )
         self.assertEqual(needed, {"304741"})
+
+
+class FooterTests(unittest.TestCase):
+    def test_the_footer_does_not_walk_through_the_cache_folder(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"FFBRIDGE_CACHE_DIR": tmp}), \
+             patch.object(os, "walk", side_effect=AssertionError("the next click waits for this walk")):
+            line = elo_common.get_cache_diagnostic_line("FFBRIDGE_CACHE_DIR")
+        self.assertIn("exists=True", line)
+        self.assertIn("writable=True", line)
 
 
 class SessionListCacheTests(unittest.TestCase):

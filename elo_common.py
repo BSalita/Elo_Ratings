@@ -984,28 +984,20 @@ def render_memory_sidebar_caption(st_module) -> None:
 
 
 def get_cache_diagnostic_line(cache_dir_env_var: str = "FFBRIDGE_CACHE_DIR") -> str:
-    """Return cache diagnostics: resolved dir, exists/writable, and file count."""
+    """Return cache diagnostics: resolved dir and whether it exists and is writable.
+
+    No file count: walking the 88,000 files of the French cache took 160 seconds after every click, and
+    the next click on a player waited for it.
+    """
     cache_dir_raw = os.getenv(cache_dir_env_var, "").strip()
     if not cache_dir_raw:
-        return f"Cache ({cache_dir_env_var}): dir=not set • exists=False • writable=False • files=0"
+        return f"Cache ({cache_dir_env_var}): dir=not set • exists=False • writable=False"
 
     cache_dir = pathlib.Path(cache_dir_raw).expanduser()
     cache_dir_resolved = cache_dir.resolve(strict=False)
     exists = cache_dir_resolved.exists() and cache_dir_resolved.is_dir()
     writable = os.access(cache_dir_resolved, os.W_OK) if exists else False
-    file_count = 0
-    if exists:
-        try:
-            for _root, _dirs, files in os.walk(cache_dir_resolved):
-                file_count += len(files)
-        except OSError:
-            file_count = -1
-
-    file_count_text = str(file_count) if file_count >= 0 else "unavailable"
-    return (
-        f"Cache ({cache_dir_env_var}): dir={cache_dir_resolved} • "
-        f"exists={exists} • writable={writable} • files={file_count_text}"
-    )
+    return f"Cache ({cache_dir_env_var}): dir={cache_dir_resolved} • exists={exists} • writable={writable}"
 
 
 # (label shown in footer, pip distribution name)
