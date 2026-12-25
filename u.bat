@@ -25,6 +25,12 @@ if not exist "D:\duckdb-tmp\" mkdir "D:\duckdb-tmp"
 "%elo_py%" "%~dp0build_acbl_field_skills.py" "%acbl_source%" --if-stale --temp "D:\duckdb-tmp" %DRY%
 if errorlevel 1 exit /b 1
 
+rem ACBL club award file (masterpoints by color on the ACBL Elo page): made anew when the club tables are newer than
+rem it, about 3 minutes and 18 GB of memory. The tournament file is left alone: the Elo step takes start ratings
+rem from it, so a new one moves ratings.
+"%elo_py%" "%~dp0acbl_awards.py" --club --if-stale --out-dir "%acbl_source%" %DRY%
+if errorlevel 1 exit /b 1
+
 rem Publish into the sibling src\data hub. Start scripts mount that tree.
 rem postmortem_start.ps1 owns _wslc_host\SavedModels.
 if not exist "%shared%\" (

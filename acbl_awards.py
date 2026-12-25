@@ -206,6 +206,15 @@ def extract_club_awards(details_files: Iterable[pathlib.Path]) -> pl.DataFrame:
     return awards_frame(rows)
 
 
+_CLUB_AWARD_TABLES = ("pigment", "awards_score", "awards", "players", "pair_summaries", "sections", "sessions")
+
+
+def club_awards_are_current(path: pathlib.Path, club_parquet_dir: pathlib.Path) -> bool:
+    """The club sidecar was made after all the tables it is made from."""
+    newest = max((club_parquet_dir / f"{table}.parquet").stat().st_mtime for table in _CLUB_AWARD_TABLES)
+    return path.exists() and path.stat().st_mtime >= newest
+
+
 def extract_club_awards_from_parquet(club_parquet_dir: pathlib.Path) -> pl.DataFrame:
     """Join club pigment/award tables into the compact sidecar schema."""
     started = datetime.now()
@@ -572,9 +581,14 @@ def awards_covered_until(
 
 
 def write_player_awards_sidecar(awards: pl.DataFrame, path: pathlib.Path) -> pathlib.Path:
-    """Sorted by player, in small row groups: a look-up reads only the groups that hold the players it asks for."""
+    """Sorted by player, in small row groups: a look-up reads only the groups that hold the players it asks for.
+
+    Written under another name first, so a run that fails leaves the file as it was.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    awards.select(list(_AWARDS_SCHEMA)).sort("player_id", maintain_order=True).write_parquet(path, row_group_size=50_000)
+    part = path.with_name(path.name + ".part")
+    awards.select(list(_AWARDS_SCHEMA)).sort("player_id", maintain_order=True).write_parquet(part, row_group_size=50_000)
+    part.replace(path)
     return path
 
 
@@ -611,10 +625,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--club", action="store_true")
     parser.add_argument("--tournament", action="store_true")
     parser.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("e:/bridge/data/acbl"))
+    parser.add_argument("--if-stale", action="store_true",
+                        help="with --club: make the file only when a club table is newer (elo/u.bat uses it)")
+    parser.add_argument("--dry-run", action="store_true", help="with --if-stale: say what would be made; write nothing")
     args = parser.parse_args(argv)
     if not args.club and not args.tournament:
         args.club = True
         args.tournament = True
+    if (args.if_stale and args.tournament) or (args.dry_run and not args.if_stale):
+        parser.error("--if-stale goes with --club alone, --dry-run with --if-stale")
     started = datetime.now()
     print(f"acbl_awards extract started {started.isoformat(timespec='seconds')}", flush=True)
     if args.tournament:
@@ -628,9 +647,14 @@ def main(argv: list[str] | None = None) -> int:
         club_dirs = club_results_parquet_search_paths()
         if not club_dirs:
             raise FileNotFoundError("No club_results_parquet directory found.")
-        awards = extract_club_awards_from_parquet(club_dirs[0])
-        path = write_player_awards_sidecar(awards, args.out_dir / CLUB_AWARDS_FILENAME)
-        print(f"wrote {path} ({awards.height:,} rows)", flush=True)
+        path = args.out_dir / CLUB_AWARDS_FILENAME
+        current = args.if_stale and club_awards_are_current(path, club_dirs[0])
+        if args.if_stale:
+            print(f"club awards: {'up to date' if current else 'build'} {path.name}", flush=True)
+        if not current and not args.dry_run:
+            awards = extract_club_awards_from_parquet(club_dirs[0])
+            write_player_awards_sidecar(awards, path)
+            print(f"wrote {path} ({awards.height:,} rows)", flush=True)
     ended = datetime.now()
     print(
         f"acbl_awards extract ended {ended.isoformat(timespec='seconds')} "

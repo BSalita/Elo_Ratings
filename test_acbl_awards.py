@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import polars as pl
 import pyarrow.parquet as pq
 
+import acbl_awards
 from acbl_awards import (
     AWARD_COLORS,
     attach_award_totals,
@@ -194,22 +197,69 @@ class AcblAwardTests(unittest.TestCase):
         )
 
 
+def _club_tables(folder: Path) -> None:
+    """One club game: ACBL's number is 900, that of its results page 70."""
+    tables = {
+        "pigment": {"award_id": ["a1", "a2", "a3"], "amount": ["1.50", "0.40", "0.30"], "color": ["Black", "red", "Black"]},
+        "awards_score": {"id": ["a1", "a2"], "player_id": ["p1", "p1"]},
+        "awards": {"id": ["a3"], "player_id": ["p2"]},
+        "players": {"id": ["p1", "p2"], "id_number": ["1111111", "2222222"], "pair_summary_id": ["s1", "s1"]},
+        "pair_summaries": {"id": ["s1"], "section_id": ["c1"]},
+        "sections": {"id": ["c1"], "session_id": ["900"]},
+        "sessions": {"id": ["900"], "event_id": ["70"]},
+    }
+    for name, columns in tables.items():
+        pl.DataFrame(columns).write_parquet(folder / f"{name}.parquet")
+
+
+class MadeAnewTests(unittest.TestCase):
+    """u.bat asks for a new club file before each copy; without that step the points stopped in August 2026."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        _club_tables(self.folder)
+        self.file = self.folder / "acbl_club_player_awards.parquet"
+        for table in self.folder.glob("*.parquet"):
+            os.utime(table, (2000, 2000))
+
+    def _run(self, *more: str) -> None:
+        with patch.object(acbl_awards, "club_results_parquet_search_paths", return_value=[self.folder]):
+            acbl_awards.main(["--club", "--if-stale", "--out-dir", str(self.folder), *more])
+
+    def test_made_when_missing_or_older_than_a_club_table(self) -> None:
+        self._run("--dry-run")
+        self.assertFalse(self.file.exists())
+        self._run()
+        self.assertEqual(pl.read_parquet(self.file).height, 3)
+        os.utime(self.file, (3000, 3000))
+        self._run()
+        self.assertEqual(self.file.stat().st_mtime, 3000)
+        os.utime(self.folder / "sessions.parquet", (4000, 4000))
+        self._run()
+        self.assertGreater(self.file.stat().st_mtime, 4000)
+
+    def test_a_run_that_fails_leaves_the_file_as_it_was(self) -> None:
+        self.file.write_text("yesterday's")
+        os.utime(self.file, (1000, 1000))
+        with patch.object(pl.DataFrame, "write_parquet", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self._run()
+        self.assertEqual((self.file.read_text(), self.file.stat().st_mtime), ("yesterday's", 1000))
+
+    def test_the_copy_asks_for_it_first(self) -> None:
+        steps = (Path(acbl_awards.__file__).parent / "u.bat").read_text(encoding="utf-8")
+        self.assertIn('acbl_awards.py" --club --if-stale', steps)
+        self.assertLess(steps.index("acbl_awards.py"), steps.index('xcopy "%acbl_source%'))
+
+
 class ClubSessionNumberTests(unittest.TestCase):
     """A club game's ACBL number (session 900) and the number of its results page (event 70) differ."""
 
     def test_the_sidecar_has_both_numbers(self) -> None:
-        tables = {
-            "pigment": {"award_id": ["a1", "a2", "a3"], "amount": ["1.50", "0.40", "0.30"], "color": ["Black", "red", "Black"]},
-            "awards_score": {"id": ["a1", "a2"], "player_id": ["p1", "p1"]},
-            "awards": {"id": ["a3"], "player_id": ["p2"]},
-            "players": {"id": ["p1", "p2"], "id_number": ["1111111", "2222222"], "pair_summary_id": ["s1", "s1"]},
-            "pair_summaries": {"id": ["s1"], "section_id": ["c1"]},
-            "sections": {"id": ["c1"], "session_id": ["900"]},
-            "sessions": {"id": ["900"], "event_id": ["70"]},
-        }
         with tempfile.TemporaryDirectory() as tmp:
-            for name, columns in tables.items():
-                pl.DataFrame(columns).write_parquet(Path(tmp) / f"{name}.parquet")
+            _club_tables(Path(tmp))
             awards = extract_club_awards_from_parquet(Path(tmp)).sort("player_id", "mp_color")
         self.assertEqual(awards.select("session_id", "event_id", "player_id", "mp_color", "mp_won").rows(), [
             ("900", "70", "1111111", "Black", 1.5),
