@@ -89,7 +89,6 @@ from elo_filter_common import (
     ACBL_DATE_RANGE_OPTIONS as _DATE_RANGE_OPTIONS,
     ACBL_MASTERPOINT_RANGES as MASTERPOINT_RANGES,
     acbl_date_from_for_range,
-    filter_acbl_leaderboard,
     format_masterpoints_label,
     masterpoints_bounds as get_masterpoints_bounds,
 )
@@ -136,6 +135,9 @@ def _fetch_remote_report_table(
     foresight: bool = False,
     replays: str = "",
     field_skills_on: bool = False,
+    player_name: str = "",
+    player_number: str = "",
+    masterpoints_range: str = "All",
 ) -> tuple[pl.DataFrame, dict]:
     """Fetch pre-aggregated report rows from the ACBL API service.
 
@@ -176,6 +178,13 @@ def _fetch_remote_report_table(
         params["replays"] = replays
     if field_skills_on:
         params["field_skills"] = True
+    # The service looks through every rated player; the page only has the first top_n.
+    if player_name:
+        params["player_name"] = player_name
+    if player_number:
+        params["player_number"] = player_number
+    if masterpoints_range != "All":
+        params["masterpoints_range"] = masterpoints_range
 
     timeout_connect = int(os.getenv("ACBL_API_CONNECT_TIMEOUT_SECONDS", "15"))
     timeout_read = int(os.getenv("ACBL_API_TIMEOUT_SECONDS", "600"))
@@ -846,6 +855,9 @@ def _acbl_report_fetch_signature(
     foresight: bool = False,
     replays: str = "",
     field_skills_on: bool = False,
+    player_name: str = "",
+    player_number: str = "",
+    masterpoints_range: str = "All",
 ) -> str:
     return json.dumps(
         {
@@ -865,6 +877,9 @@ def _acbl_report_fetch_signature(
             "foresight": bool(foresight),
             "replays": replays,
             "field_skills": bool(field_skills_on),
+            "player_name": player_name,
+            "player_number": player_number,
+            "masterpoints_range": masterpoints_range,
         },
         sort_keys=True,
     )
@@ -1079,7 +1094,6 @@ ACBL_URL_PARAMS = {
     "min_skill_z": {
         "session_key": "acbl_min_skill_z",
         "parser": coerce_float(-90.0, 5.0),
-        "default": 0.7,
     },
     # Replay robots placed on the Players leaderboard: comma-separated short names (MortyAI); none by default.
     "replays": {
@@ -1169,6 +1183,29 @@ def _render_replay_robot_detail(player_id: str, payload: dict) -> None:
         st.markdown(f"- {c}")
 
 
+def _acbl_search_note(found: int, top_n: int, rating_type: str, min_sessions: int, pool: dict | None, *,
+                      looks_for_player: bool, masterpoints_range: str, gate_on: bool) -> str:
+    """What a search found, among whom, and which rank the rows show."""
+    who = rating_type.lower()
+    everybody = f"all {pool['players']:,} {who}" if pool else f"all {who}"
+    if not found:
+        return (
+            f"🔍 No match among {everybody} with at least {min_sessions} sessions. Lower **Minimum sessions played** "
+            "or choose another event type, date range, game type or strata."
+        )
+    first = "The first " if found == top_n else ""
+    band = "" if masterpoints_range == "All" else f" with {masterpoints_range} masterpoints"
+    if not looks_for_player:
+        return f"🔍 {first}{found:,} {who}{band}. The ranks are those of the whole list."
+    note = f"🔍 {first}{found:,} {'match' if found == 1 else 'matches'}{band} among {everybody} with at least {min_sessions} sessions."
+    if gate_on:
+        note += (
+            " The ranks here count all of them. The list without a search leaves out everyone below the skill "
+            "gate, so the same player has a smaller rank number there, or none."
+        )
+    return note
+
+
 def _acbl_report_panel() -> None:
     ctx = st.session_state.get("_acbl_sidebar_ctx")
     if not ctx:
@@ -1190,8 +1227,11 @@ def _acbl_report_panel() -> None:
     field_skills_on = bool(ctx.get("field_skills", False))
 
     prior_sessions = int(st.session_state.get("acbl_prior_sessions", ACBL_DEFAULT_PRIOR_SESSIONS))
-    masterpoints_filter = st.session_state.get("masterpoints_filter", "All")
-    fetch_sig = _acbl_report_fetch_signature(
+    masterpoints_range = st.session_state.get("masterpoints_filter", "All")
+    player_name = st.session_state.get("player_name_filter", "").strip()
+    player_number = st.session_state.get("player_number_filter", "").strip()
+    looks_for_player = bool(player_name or player_number)
+    request = dict(
         club_or_tournament=club_or_tournament,
         rating_type=rating_type,
         top_n=int(top_n),
@@ -1204,12 +1244,20 @@ def _acbl_report_panel() -> None:
         prior_sessions=prior_sessions,
         strata=strata,
         platinum_events=platinum_events,
-        min_skill_z=min_skill_z,
+        # Left out, the service searches without the skill gate: a player below it must be found, too.
+        min_skill_z=None if looks_for_player else min_skill_z,
         foresight=foresight,
         replays=replays,
         field_skills_on=field_skills_on,
+        player_name=player_name,
+        player_number=player_number,
+        masterpoints_range=masterpoints_range,
     )
-    cached_fetch = st.session_state.get("_acbl_report_fetch_cache")
+    fetch_sig = _acbl_report_fetch_signature(**request)
+    # A search keeps its own answer, so that the list is there at once when the search is cleared.
+    searches = looks_for_player or masterpoints_range != "All"
+    fetch_slot = "_acbl_search_fetch_cache" if searches else "_acbl_report_fetch_cache"
+    cached_fetch = st.session_state.get(fetch_slot)
     if (
         isinstance(cached_fetch, dict)
         and cached_fetch.get("sig") == fetch_sig
@@ -1226,28 +1274,11 @@ def _acbl_report_panel() -> None:
                 else "up to 30 seconds"
             )
             with st.spinner(f"Fetching data from API server ({load_hint})..."):
-                remote_table_df, remote_payload = _fetch_remote_report_table(
-                    club_or_tournament=club_or_tournament,
-                    rating_type=rating_type,
-                    top_n=int(top_n),
-                    min_sessions=int(min_sessions),
-                    rating_method=rating_method,
-                    moving_avg_days=int(moving_avg_days),
-                    elo_rating_type=elo_rating_type,
-                    date_from=date_from,
-                    online_filter=online_filter,
-                    prior_sessions=prior_sessions,
-                    strata=strata,
-                    platinum_events=platinum_events,
-                    min_skill_z=min_skill_z,
-                    foresight=foresight,
-                    replays=replays,
-                    field_skills_on=field_skills_on,
-                )
+                remote_table_df, remote_payload = _fetch_remote_report_table(**request)
         except Exception as exc:
             st.error(str(exc))
             st.stop()
-        st.session_state["_acbl_report_fetch_cache"] = {
+        st.session_state[fetch_slot] = {
             "sig": fetch_sig,
             "table": remote_table_df,
             "payload": remote_payload,
@@ -1434,23 +1465,12 @@ def _acbl_report_panel() -> None:
                     work_df = pl.from_pandas(work_df)
             except Exception:
                 pass
-            # Apply the independent player-name and player-number filters.
-            player_name_filter_value = st.session_state.get('player_name_filter', '').strip()
-            player_number_filter_value = st.session_state.get('player_number_filter', '').strip()
-            mp_filter_label = st.session_state.get('masterpoints_filter', 'All')
-            original_count = len(work_df)
-            try:
-                work_df = filter_acbl_leaderboard(
-                    work_df,
-                    rating_type=rating_type,
-                    player_name=player_name_filter_value,
-                    player_number=player_number_filter_value,
-                    masterpoints_range=mp_filter_label,
-                )
-            except ValueError as exc:
-                st.warning(str(exc))
-            if player_name_filter_value or player_number_filter_value or mp_filter_label != "All":
-                st.info(f"🔍 Sidebar filters: {len(work_df)} of {original_count} rows")
+            if searches:
+                st.info(_acbl_search_note(
+                    len(work_df), int(top_n), rating_type, int(min_sessions), remote_payload.get("pool"),
+                    looks_for_player=looks_for_player, masterpoints_range=masterpoints_range,
+                    gate_on=min_skill_z > SKILL_GATE_DISABLED,
+                ))
         
             # Convert to pandas for AgGrid
             # Convert to pandas for AgGrid rendering
@@ -2070,21 +2090,19 @@ def main():
         event_kind = club_or_tournament.lower()
         default_z = default_min_skill_z(event_kind)
         slider_key = f"acbl_min_skill_z_{event_kind}"
+        if "acbl_skill_gates" not in st.session_state:
+            # First run: a value in the link is meant for the event type of the link, not for the other one.
+            linked = st.session_state.get("acbl_min_skill_z")
+            st.session_state.acbl_skill_gates = (
+                {event_kind: float(linked)} if linked is not None and 0.0 <= float(linked) <= 2.0 else {}
+            )
+        skill_gates = st.session_state.acbl_skill_gates
         if slider_key not in st.session_state:
-            shared = st.session_state.get("acbl_min_skill_z")
-            if (
-                shared is not None
-                and float(shared) > SKILL_GATE_DISABLED
-                and 0.0 <= float(shared) <= 2.0
-            ):
-                st.session_state[slider_key] = float(shared)
-            else:
-                st.session_state[slider_key] = default_z
+            st.session_state[slider_key] = skill_gates.get(event_kind, default_z)
         min_skill_z_slider = st.slider(
             "Minimum Skill_Z",
             min_value=0.0,
             max_value=2.0,
-            value=default_z,
             step=0.05,
             key=slider_key,
             disabled=not skill_gate_on,
@@ -2098,7 +2116,9 @@ def main():
             if not skill_gate_on
             else float(min_skill_z_slider)
         )
-        st.session_state.acbl_min_skill_z = min_skill_z
+        skill_gates[event_kind] = float(min_skill_z_slider)
+        # For the link only. The two event types have different defaults, so the default itself is left out here.
+        st.session_state.acbl_min_skill_z = None if min_skill_z == default_z else min_skill_z
 
         _replay_robot_list()
         st.checkbox(
@@ -2208,6 +2228,7 @@ def main():
         import gc
         _clear_table_cache()
         st.session_state.pop("_acbl_report_fetch_cache", None)
+        st.session_state.pop("_acbl_search_fetch_cache", None)
         if 'sql_query_history' in st.session_state:
             st.session_state.sql_query_history = []
         gc.collect()
@@ -2258,13 +2279,6 @@ def main():
             try:
                 if not hasattr(table_df, 'select'):
                     table_df = pl.from_pandas(table_df)
-                table_df = filter_acbl_leaderboard(
-                    table_df,
-                    rating_type=rating_type,
-                    player_name=st.session_state.get('player_name_filter', ''),
-                    player_number=st.session_state.get('player_number_filter', ''),
-                    masterpoints_range=st.session_state.get('masterpoints_filter', 'All'),
-                )
                 table_df = apply_aggrid_sort_model(
                     table_df,
                     st.session_state.get(LEADERBOARD_SORT_MODEL_KEY)
