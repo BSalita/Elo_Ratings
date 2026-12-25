@@ -7,6 +7,7 @@ import polars as pl
 
 import brill_deviations
 import elo_brill
+from acbl_display_scale import display_scale
 from elo_common import DEFAULT_ELO
 
 
@@ -301,7 +302,8 @@ class LeaderboardTests(unittest.TestCase):
 
 
 class AcblEquivalentTests(unittest.TestCase):
-    """The anchor entrant maps to its ACBL rating; others move by twice their raw Brill difference."""
+    """The anchor entrant maps to its ACBL rating; others move by twice their raw Brill difference. All of it is
+    shown as the ACBL page shows a club player."""
 
     def setUp(self) -> None:
         anchor = elo_brill.ACBL_ANCHOR_PLAYER_ID
@@ -314,14 +316,14 @@ class AcblEquivalentTests(unittest.TestCase):
         table = elo_brill.leaderboard(self.boards, self.sessions, self.scale, min_games=1)
         rows = {r["Player_ID"]: r for r in table.to_dicts()}
         anchor = rows[elo_brill.ACBL_ANCHOR_PLAYER_ID]
-        self.assertEqual(anchor["ACBL_Elo_Est"], round(elo_brill.ACBL_ANCHOR_ELO))
-        self.assertEqual((anchor["ACBL_Elo_Lo"], anchor["ACBL_Elo_Hi"]),
-                         (round(elo_brill.ACBL_ANCHOR_LO), round(elo_brill.ACBL_ANCHOR_HI)))
+        # A rating of 1547 in ACBL's files reads 1863 on the ACBL page's list of club players.
+        self.assertEqual([anchor[column] for column in elo_brill.ACBL_EQUIVALENT_COLUMNS], [1863, 1688, 2026])
         for pid in ("H:ann", "H:bob"):
             r = rows[pid]
-            expected = elo_brill.ACBL_ANCHOR_ELO + 2 * (r["Elo_Raw"] - anchor["Elo_Raw"])
-            self.assertLessEqual(abs(r["ACBL_Elo_Est"] - expected), 1.0)
-            self.assertEqual(r["ACBL_Elo_Hi"] - r["ACBL_Elo_Lo"], round(elo_brill.ACBL_ANCHOR_HI - elo_brill.ACBL_ANCHOR_LO))
+            expected = elo_brill.acbl_shown(elo_brill.ACBL_ANCHOR_ELO + 2 * (r["Elo_Raw"] - anchor["Elo_Raw"]))
+            # Elo_Raw is rounded, and a rating point is about ten points of the page.
+            self.assertLessEqual(abs(r["ACBL_Elo_Est"] - expected), 11.0)
+            self.assertLessEqual(abs(r["ACBL_Elo_Hi"] - r["ACBL_Elo_Lo"] - (2026 - 1688)), 1)
         self.assertGreater(rows["H:ann"]["ACBL_Elo_Est"], anchor["ACBL_Elo_Est"])
         self.assertLess(rows["H:bob"]["ACBL_Elo_Est"], anchor["ACBL_Elo_Est"])
 
@@ -330,9 +332,10 @@ class AcblEquivalentTests(unittest.TestCase):
         table = elo_brill.leaderboard(self.boards, self.sessions, self.scale, min_games=1)
         rows = {r["Player_ID"]: r for r in table.to_dicts()}
         a, b = rows["H:ann"], rows[elo_brill.ACBL_ANCHOR_PLAYER_ID]
-        # 2 x (SD / 400) x displayed difference, within the rounding of the displayed Elo
-        via_display = 2 * (sd / 400) * (a["Elo"] - b["Elo"])
-        self.assertLessEqual(abs((a["ACBL_Elo_Est"] - b["ACBL_Elo_Est"]) - via_display), 2 * sd / 400 + 1)
+        # 2 x (Brill SD / ACBL SD) x displayed difference, within the rounding of the displayed Elo
+        step = 2 * sd / display_scale("club", "player")[1]
+        via_display = step * (a["Elo"] - b["Elo"])
+        self.assertLessEqual(abs((a["ACBL_Elo_Est"] - b["ACBL_Elo_Est"]) - via_display), step + 1)
 
     def test_no_anchor_in_view_gives_nulls(self) -> None:
         boards = self.boards.filter(pl.col("Player_ID") != elo_brill.ACBL_ANCHOR_PLAYER_ID)

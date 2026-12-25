@@ -50,7 +50,10 @@ import polars as pl
 
 import brill_deviations
 import brill_shadows
+from acbl_display_scale import display_scale
 from elo_common import (
+    CHESS_DISPLAY_MEAN,
+    CHESS_DISPLAY_SD,
     DEFAULT_ELO,
     calculate_elo_from_percentage,
     get_elo_title,
@@ -921,7 +924,8 @@ OFFSYS_COLUMNS = (
 )
 # ACBL-equivalent Elo (estimate). Morty AI, a Brill entrant, was measured on ACBL deals (2026-12-06 pilot of
 # 20 ACBL players): its bidding with average human card play scores like an ACBL player rated 1547 (95% range
-# 1530 to 1563); with its own declarer play credited, 1555. Both Elo systems use the logistic 400 curve on board
+# 1530 to 1563); with its own declarer play credited, 1555. These are ratings as ACBL's files hold them; the
+# columns give what the ACBL page shows for such a rating (acbl_shown). Both Elo systems use the logistic 400 curve on board
 # matchpoint fractions; an ACBL player's rating counts half in a partnership, a Brill entrant's whole (its robot
 # partner is the same for everyone), so equal expected matchpoints give
 #   ACBL difference = 2 x Brill raw difference = 2 x (Brill SD / 400) x Brill displayed difference.
@@ -937,6 +941,12 @@ ACBL_ELO_MEDIAN = 1524.0
 ACBL_EQUIVALENT_COLUMNS = ("ACBL_Elo_Est", "ACBL_Elo_Lo", "ACBL_Elo_Hi")
 
 
+def acbl_shown(rating):
+    """The number the ACBL page's list of club players shows for a rating (a number or a Polars expression)."""
+    mean, sd = display_scale("club", "player")
+    return CHESS_DISPLAY_MEAN + CHESS_DISPLAY_SD * (rating - mean) / sd
+
+
 def acbl_equivalent(table: pl.DataFrame, sessions: pl.DataFrame) -> pl.DataFrame:
     """ACBL_Elo_Est and its 95% range (the anchor's range; the entrant's own rating noise is not included) for
     every row, from Elo_Raw against the anchor's latest raw rating in the same replayed sessions. Null when the
@@ -947,9 +957,9 @@ def acbl_equivalent(table: pl.DataFrame, sessions: pl.DataFrame) -> pl.DataFrame
         return table.with_columns(*[pl.lit(None, dtype=pl.Int32).alias(c) for c in ACBL_EQUIVALENT_COLUMNS])
     delta = 2.0 * (pl.col("Elo_Raw").cast(pl.Float64) - float(anchor[-1]))
     return table.with_columns(
-        (ACBL_ANCHOR_ELO + delta).round(0).cast(pl.Int32).alias("ACBL_Elo_Est"),
-        (ACBL_ANCHOR_LO + delta).round(0).cast(pl.Int32).alias("ACBL_Elo_Lo"),
-        (ACBL_ANCHOR_HI + delta).round(0).cast(pl.Int32).alias("ACBL_Elo_Hi"),
+        acbl_shown(ACBL_ANCHOR_ELO + delta).round(0).cast(pl.Int32).alias("ACBL_Elo_Est"),
+        acbl_shown(ACBL_ANCHOR_LO + delta).round(0).cast(pl.Int32).alias("ACBL_Elo_Lo"),
+        acbl_shown(ACBL_ANCHOR_HI + delta).round(0).cast(pl.Int32).alias("ACBL_Elo_Hi"),
     )
 
 
@@ -970,11 +980,12 @@ METRIC_DEFINITIONS = {
            "event in the date range, on a fixed chess-style scale: 1500 and 400 are the mean and "
            "standard deviation of the all-event ratings of the players with 10 or more events.",
     "Avg_Pct": "Mean board matchpoint percentage against the other tables, IMP events included.",
-    "ACBL_Elo_Est": "Estimated ACBL player Elo: the same result on ACBL's scale, anchored on Morty AI, a robot also "
-                    f"measured against ACBL players (it rates about {ACBL_ANCHOR_ELO:.0f} there). ACBL_Elo_Lo / "
-                    "ACBL_Elo_Hi are the 95% range of that anchor. For orientation: the ACBL median is about "
-                    f"{ACBL_ELO_MEDIAN:.0f}, the top 1% start near {ACBL_ELO_TOP_1PCT:.0f} and the top 0.1% near "
-                    f"{ACBL_ELO_TOP_01PCT:.0f}. An estimate: see the FAQ.",
+    "ACBL_Elo_Est": "Estimated ACBL player Elo: the same result as the ACBL Elo page's list of club players would "
+                    "show it, anchored on Morty AI, a robot also measured against ACBL players (about "
+                    f"{acbl_shown(ACBL_ANCHOR_ELO):.0f} there). ACBL_Elo_Lo / ACBL_Elo_Hi are the 95% range of that "
+                    f"anchor. For orientation: the median on that list is about {acbl_shown(ACBL_ELO_MEDIAN):.0f}, the "
+                    f"top 1% start near {acbl_shown(ACBL_ELO_TOP_1PCT):.0f} and the top 0.1% near "
+                    f"{acbl_shown(ACBL_ELO_TOP_01PCT):.0f}. An estimate: see the FAQ.",
     "Avg_IMP": "Mean cross-IMPs per board against the other tables.",
     "Wins": "Events where the site ranked the player first.",
     "DD_Tricks_Diff_Avg": "Declarer play: mean of tricks taken minus double-dummy tricks on boards "
