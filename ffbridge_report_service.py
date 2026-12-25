@@ -1531,46 +1531,6 @@ def run_top_pairs_favorite(
     return result.head(top_n), sql, prior_anchor
 
 
-def player_metrics_from_results(
-    results_df: pl.DataFrame,
-    min_games: int,
-    use_handicap: bool,
-) -> Tuple[int, float, float]:
-    """Active-player count, mean games, and max latest Elo from result rows."""
-    if results_df.is_empty():
-        return 0, 0.0, 0.0
-    elo1 = "player1_handicap_elo_after" if use_handicap else "player1_scratch_elo_after"
-    elo2 = "player2_handicap_elo_after" if use_handicap else "player2_scratch_elo_after"
-    p1 = results_df.select(
-        pl.col("player1_id").alias("player_id"),
-        pl.col(elo1).alias("elo"),
-        pl.col("date"),
-    )
-    p2 = results_df.select(
-        pl.col("player2_id").alias("player_id"),
-        pl.col(elo2).alias("elo"),
-        pl.col("date"),
-    )
-    stats = (
-        pl.concat([p1, p2])
-        .sort("date")
-        .group_by("player_id")
-        .agg(
-            pl.len().alias("games_played"),
-            pl.col("elo").last().alias("elo_rating"),
-        )
-        .filter(pl.col("games_played") >= min_games)
-    )
-    if stats.is_empty():
-        return 0, 0.0, 0.0
-    return (
-        stats.height,
-        float(stats.select(pl.col("games_played").mean()).item() or 0.0),
-        float(stats.select(pl.col("elo_rating").max()).item() or 0.0),
-    )
-
-
-
 # -------------------------------
 # One-call report (used by the MCP server)
 # -------------------------------

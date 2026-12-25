@@ -15,7 +15,6 @@ Supports both:
 """
 
 import json
-import math
 import os
 
 # Prevent Intel Fortran runtime (libifcoremd.dll / MKL) from installing its own
@@ -143,7 +142,6 @@ from ffbridge_report_service import (
     load_filtered_quality_sidecars as _load_filtered_quality_sidecars,
     load_foresight_stats as _load_foresight_stats,
     load_quality_sidecars as _load_quality_sidecars,
-    player_metrics_from_results as _player_metrics_from_results,
     resolve_elo_cache_key as _resolve_elo_cache_key,
     run_top_players_favorite,
     run_top_pairs_favorite,
@@ -2282,88 +2280,32 @@ def _cached_foresight_stats(
     return _load_foresight_stats(results_df, has_population_filter=True)
 
 
-@st.cache_data(show_spinner=False)
-def _cached_top_players_both(
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cached_ranking(
     results_df: pl.DataFrame,
-    top_n: int,
+    rating_type: str,
+    use_handicap: bool,
     min_games: int,
     prior_sessions: int,
     quality_df: Optional[pl.DataFrame],
     foresight_df: Optional[pl.DataFrame] = None,
-) -> Tuple[pl.DataFrame, pl.DataFrame, str, str, Optional[float], Optional[float]]:
+) -> Tuple[pl.DataFrame, str, Optional[float]]:
+    """The whole ranking behind the page's table: every player or pair with enough games."""
     if results_df.is_empty():
-        empty = pl.DataFrame()
-        return empty, empty, "", "", None, None
-    hc, sql_h, anchor_h = run_top_players_favorite(
-        results_df, top_n, min_games, use_handicap=True, prior_sessions=prior_sessions,
-        quality_df=quality_df, foresight_df=foresight_df,
-    )
-    sc, sql_s, anchor_s = run_top_players_favorite(
-        results_df, top_n, min_games, use_handicap=False, prior_sessions=prior_sessions,
-        quality_df=quality_df, foresight_df=foresight_df,
-    )
-    return hc, sc, sql_h, sql_s, anchor_h, anchor_s
-
-
-@st.cache_data(show_spinner=False)
-def _cached_top_pairs_both(
-    results_df: pl.DataFrame,
-    top_n: int,
-    min_games: int,
-    prior_sessions: int,
-    quality_df: Optional[pl.DataFrame],
-    foresight_df: Optional[pl.DataFrame] = None,
-) -> Tuple[pl.DataFrame, pl.DataFrame, str, str, Optional[float], Optional[float]]:
-    if results_df.is_empty():
-        empty = pl.DataFrame()
-        return empty, empty, "", "", None, None
-    hc, sql_h, anchor_h = run_top_pairs_favorite(
-        results_df, top_n, min_games, use_handicap=True,
-        prior_sessions=prior_sessions, quality_df=quality_df,
-        foresight_df=foresight_df,
-    )
-    sc, sql_s, anchor_s = run_top_pairs_favorite(
-        results_df, top_n, min_games, use_handicap=False,
-        prior_sessions=prior_sessions, quality_df=quality_df,
-        foresight_df=foresight_df,
-    )
-    return hc, sc, sql_h, sql_s, anchor_h, anchor_s
-
-
-@st.cache_data(show_spinner=False)
-def _cached_player_metrics(
-    results_df: pl.DataFrame, min_games: int, use_handicap: bool,
-) -> Tuple[int, float, float]:
-    return _player_metrics_from_results(results_df, min_games, use_handicap)
-
-
-def _pair_metric_triple(results_df: pl.DataFrame, min_games: int, use_handicap: bool) -> Tuple[int, float, float]:
-    if results_df.is_empty():
-        return 0, 0.0, 0.0
-    elo_col = "handicap_pair_elo" if use_handicap else "scratch_pair_elo"
-    pair_stats = (
-        results_df.group_by("pair_id")
-        .agg(
-            pl.len().alias("games"),
-            pl.col(elo_col).mean().alias("elo"),
-        )
-        .filter(pl.col("games") >= min_games)
-    )
-    if pair_stats.is_empty():
-        return 0, 0.0, 0.0
-    return (
-        pair_stats.height,
-        pair_stats.select(pl.col("games").mean()).item(),
-        pair_stats.select(pl.col("elo").max()).item(),
+        return pl.DataFrame(), "", None
+    run = run_top_players_favorite if rating_type == "Players" else run_top_pairs_favorite
+    # A result row holds two players, so no ranking is longer than twice the number of rows.
+    return run(
+        results_df, 2 * results_df.height, min_games, use_handicap=use_handicap,
+        prior_sessions=prior_sessions, quality_df=quality_df, foresight_df=foresight_df,
     )
 
 
-@st.cache_data(show_spinner=False)
-def _cached_pair_metric_triple(
-    results_df: pl.DataFrame, min_games: int, use_handicap: bool,
-) -> Tuple[int, float, float]:
-    """Cached pair leaderboard metrics (expensive on full result history)."""
-    return _pair_metric_triple(results_df, min_games, use_handicap)
+def _ranking_figures(ranking: pl.DataFrame, elo_column: str) -> Tuple[int, float, int]:
+    """Number of places, mean number of games and best rating of a whole ranking, for the cards above the table."""
+    if ranking.is_empty():
+        return 0, 0.0, 0
+    return ranking.height, float(ranking["Games"].mean()), int(ranking[elo_column].max())
 
 
 # -------------------------------
@@ -2644,10 +2586,23 @@ def _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4) -> None:
             st.caption(f"Date range: {date_range_choice} (from {dr_from})")
         else:
             st.caption(f"Date range: {date_range_choice}")
-    if rating_type == "Players":
-        active_count, avg_games, highest_elo = ctx["player_metrics_hc"] if use_handicap else ctx["player_metrics_sc"]
-    else:
-        active_count, avg_games, highest_elo = ctx["pair_metrics_hc"] if use_handicap else ctx["pair_metrics_sc"]
+    # Developer Settings: foresight z-score columns (foresight.py).
+    foresight_players = foresight_pairs = None
+    foresight_note = ""
+    if st.session_state.get("ffbridge_show_foresight", False):
+        foresight_players, foresight_pairs, foresight_status = _cached_foresight_stats(results_df)
+        foresight_note = foresight_caption(foresight_status)
+    _load_debug_log(f"leaderboard panel: ranking all {rating_type.lower()}")
+    ranking, sql_query, prior_anchor = _cached_ranking(
+        results_df, rating_type, use_handicap, min_games, int(prior_sessions),
+        quality_players if rating_type == "Players" else quality_pairs,
+        foresight_players if rating_type == "Players" else foresight_pairs,
+    )
+    _load_debug_log(f"leaderboard panel: ranking ready ({ranking.height} rows)")
+    # The cards describe the ranking below them, so they are read from it.
+    active_count, avg_games, highest_elo = _ranking_figures(
+        ranking, f"{'HC_' if use_handicap else ''}{'Player' if rating_type == 'Players' else 'Pair'}_Elo"
+    )
     metric_m2.markdown(
         f'<div class="metric-card"><small>{"Active Players" if rating_type == "Players" else "Active Pairs"}</small><br>'
         f'<span style="font-size:1.4rem; color:#ffc107; font-weight:700;">{active_count}</span></div>',
@@ -2658,34 +2613,19 @@ def _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4) -> None:
         f'<span style="font-size:1.4rem; color:#ffc107; font-weight:700;">{avg_games:.1f}</span></div>',
         unsafe_allow_html=True,
     )
-    highest_elo_display = 0 if highest_elo is None or not math.isfinite(highest_elo) else round(highest_elo)
     metric_m4.markdown(
         f'<div class="metric-card"><small>{"Highest Elo" if rating_type == "Players" else "Highest Pair Elo"}</small><br>'
-        f'<span style="font-size:1.4rem; color:#ffc107; font-weight:700;">{highest_elo_display}</span></div>',
+        f'<span style="font-size:1.4rem; color:#ffc107; font-weight:700;">{highest_elo}</span></div>',
         unsafe_allow_html=True,
     )
     st.markdown("<br>", unsafe_allow_html=True)
     st.session_state.full_results_df = results_df
-    # Developer Settings: foresight z-score columns (foresight.py).
-    foresight_players = foresight_pairs = None
-    if st.session_state.get("ffbridge_show_foresight", False) and not results_df.is_empty():
-        foresight_players, foresight_pairs, foresight_status = _cached_foresight_stats(results_df)
-        st.caption(foresight_caption(foresight_status))
+    if foresight_note:
+        st.caption(foresight_note)
     # Display tables
     if rating_type == "Players":
         if not results_df.is_empty():
-            _load_debug_log("leaderboard panel: running top players SQL (hc+sc)")
-            hc_players, sc_players, sql_h, sql_s, anchor_h, anchor_s = _cached_top_players_both(
-                results_df, top_n, min_games, int(prior_sessions),
-                quality_players, foresight_players,
-            )
-            _load_debug_log(
-                f"leaderboard panel: top players ready "
-                f"(hc={hc_players.height}, sc={sc_players.height} rows)"
-            )
-            top_players = hc_players if use_handicap else sc_players
-            sql_query = sql_h if use_handicap else sql_s
-            prior_anchor = anchor_h if use_handicap else anchor_s
+            top_players = ranking.head(top_n)
             if "Quality_Rank" in top_players.columns:
                 st.caption(
                     f"Quality data through {ctx['quality_status']['cutoff']}."
@@ -2916,18 +2856,7 @@ def _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4) -> None:
                 st.info(f"No players match the minimum requirement of {min_games} games.")
     else:
         if not results_df.is_empty():
-            _load_debug_log("leaderboard panel: running top pairs SQL (hc+sc)")
-            hc_pairs, sc_pairs, sql_h, sql_s, anchor_h, anchor_s = _cached_top_pairs_both(
-                results_df, top_n, min_games, int(prior_sessions),
-                quality_pairs, foresight_pairs,
-            )
-            _load_debug_log(
-                f"leaderboard panel: top pairs ready "
-                f"(hc={hc_pairs.height}, sc={sc_pairs.height} rows)"
-            )
-            top_pairs = hc_pairs if use_handicap else sc_pairs
-            sql_query = sql_h if use_handicap else sql_s
-            prior_anchor = anchor_h if use_handicap else anchor_s
+            top_pairs = ranking.head(top_n)
             if "Quality_Rank" in top_pairs.columns:
                 st.caption(
                     f"Quality data through {ctx['quality_status']['cutoff']}."
@@ -3559,26 +3488,6 @@ def _load_main_content(
             st.rerun()
         _load_debug_log(f"club list unchanged ({len(unique_clubs)} clubs)")
 
-    _load_debug_log("computing player metric triples")
-    player_metrics_hc = (
-        _cached_player_metrics(results_df, min_games, True)
-        if not results_df.is_empty() else (0, 0.0, 0.0)
-    )
-    _load_debug_log("player metrics (handicap) done")
-    player_metrics_sc = (
-        _cached_player_metrics(results_df, min_games, False)
-        if not results_df.is_empty() else (0, 0.0, 0.0)
-    )
-    _load_debug_log("player metrics (scratch) done")
-    if rating_type == "Pairs":
-        pair_metrics_hc = _cached_pair_metric_triple(results_df, min_games, True)
-        _load_debug_log(f"pair metrics (handicap) done ({results_df.height} result rows scanned)")
-        pair_metrics_sc = _cached_pair_metric_triple(results_df, min_games, False)
-        _load_debug_log("pair metrics (scratch) done")
-    else:
-        pair_metrics_hc = (0, 0.0, 0.0)
-        pair_metrics_sc = (0, 0.0, 0.0)
-        _load_debug_log("pair metrics skipped (Players view)")
     st.session_state["_ff_lb_ctx"] = {
         "results_df": results_df,
         "rating_type": rating_type,
@@ -3592,10 +3501,6 @@ def _load_main_content(
         "top_n": top_n,
         "min_games": min_games,
         "prior_sessions": prior_sessions,
-        "player_metrics_hc": player_metrics_hc,
-        "player_metrics_sc": player_metrics_sc,
-        "pair_metrics_hc": pair_metrics_hc,
-        "pair_metrics_sc": pair_metrics_sc,
         "quality_status": quality_status,
     }
     _load_debug_log("leaderboard context ready; rendering panel")
