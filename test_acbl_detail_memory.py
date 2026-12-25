@@ -81,6 +81,12 @@ class DetailMemoryTests(unittest.TestCase):
         for unknown in ("9999999", "J123456"):
             self.assertEqual(self._detail(player_id=unknown), ([], 0))
 
+    def test_a_pair_that_never_played_together(self) -> None:
+        self.assertEqual(self._detail(rating_type="Pairs", pair_ids=f"{PARTNER}-{OTHER}")[0], [])
+        with self.assertRaises(api.HTTPException) as refused:
+            self._detail(rating_type="Pairs", pair_ids=str(ME))
+        self.assertEqual(refused.exception.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

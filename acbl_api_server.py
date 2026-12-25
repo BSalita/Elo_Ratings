@@ -1458,8 +1458,6 @@ def _build_player_detail(df: pl.DataFrame, player_id: str, elo_rating_type: str,
 
 
 def _build_pair_detail(df: pl.DataFrame, pair_ids: str, elo_rating_type: str, club_or_tournament: str) -> pl.DataFrame:
-    if "-" not in pair_ids:
-        return pl.DataFrame()
     player_a, player_b = pair_ids.split("-", 1)
     elo_columns = get_elo_column_names(elo_rating_type)
     frames: list[pl.DataFrame] = []
@@ -1481,8 +1479,6 @@ def _build_pair_detail(df: pl.DataFrame, pair_ids: str, elo_rating_type: str, cl
             & pl.col(pair_elo_col).is_not_null()
             & (~pl.col(pair_elo_col).is_nan())
         )
-        if side_df.is_empty():
-            continue
         opp_side = "EW" if side == "NS" else "NS"
         opp1, opp2 = (("E", "W") if opp_side == "EW" else ("N", "S"))
         cols_to_select = [
@@ -2530,6 +2526,8 @@ def acbl_detail(
                 raise HTTPException(status_code=400, detail="player_id is required for Players detail.")
             if rating_type == "Pairs" and not pair_ids:
                 raise HTTPException(status_code=400, detail="pair_ids is required for Pairs detail.")
+            if rating_type == "Pairs" and "-" not in str(pair_ids):
+                raise HTTPException(status_code=400, detail="pair_ids must be two player numbers joined by a hyphen.")
             # A pair's boards are among its first player's; _build_pair_detail picks them out.
             whose_boards = str(player_id) if rating_type == "Players" else str(pair_ids).split("-", 1)[0]
             t_parse_end = time.perf_counter()
