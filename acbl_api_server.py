@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import functools
 import gc
 import json
 import os
@@ -46,9 +45,11 @@ from elo_favorites import (
     button_prompt_ids,
     flatten_favorites,
     load_favorites,
-    run_favorite,
+    normalize_from_self,
+    process_sql_macros,
     run_sql,
     sql_time_limit,
+    vetted_prompt_sql,
 )
 from foresight import (
     FORESIGHT_METRIC_DEFINITIONS,
@@ -527,8 +528,8 @@ _SQL_FORBIDDEN = re.compile(
     re.IGNORECASE,
 )
 MAX_ACBL_SQL_ROWS = 10000
-# A player search ranks this many rows before filtering (every ranked player or pair).
-IDENTITY_SEARCH_TOP_N = 10_000_000
+# The length of a list that leaves nobody out.
+ALL_ROWS = 10_000_000
 ACBL_RECENT_BOARD_RESULTS = r"e:/bridge/data/acbl/recent/board_results.parquet"
 _ACBL_FAVORITES: dict | None = None
 _ACBL_CLONE_CACHE: dict[tuple, pl.DataFrame] = {}
@@ -2047,11 +2048,17 @@ def _replay_robot_note(replay_ids: tuple[str, ...], *, rating_type: str, identit
     return None
 
 
-# Finished lists, each with the time when it was last asked for. Nearly every visitor opens the same one.
-_KEPT_REPORTS: dict[tuple, dict] = {}
-_KEPT_REPORTS_LOCK = _threading.Lock()
-MAX_KEPT_REPORTS = 20
-MAX_KEPT_REPORT_ROWS = 1000
+# Whole rankings, each with the time when it was last asked for: everyone with enough sessions, with all columns. A list
+# shows the first rows of one and a search looks through it, so neither the next visitor nor a search, another length
+# or another skill gate needs a new scan of the boards.
+_KEPT_RANKINGS: dict[tuple, dict] = {}
+_KEPT_RANKINGS_LOCK = _threading.Lock()
+MAX_KEPT_RANKINGS = 6
+# A longer ranking is not kept, and only the rows that are shown get the columns from other files: for all 720,000 pairs
+# with one session or more they took 25 GB for a moment.
+MAX_KEPT_RANKING_ROWS = 100_000
+# The skill score before rounding, by which the skill gate is decided. It is no part of an answer.
+_EXACT_SKILL = "Skill_Z_Exact"
 
 
 def _report_file_stamps() -> tuple:
@@ -2060,38 +2067,187 @@ def _report_file_stamps() -> tuple:
     return tuple(sorted((str(path), path.stat().st_mtime_ns) for path in files if path.is_file()))
 
 
-def _keep_finished_reports(report):
-    """Answer a question that somebody asked before from the kept lists, without waiting for the running one.
+def _ranking_for(**choices) -> tuple[dict, bool]:
+    """The whole ranking for these choices, and whether it was there already.
 
-    Who asks for a list that is being worked out gets that one. ``perf`` of a kept answer has the source
-    "kept answer" and, like ``started_at`` and ``ended_at``, the times of its making.
+    A kept one comes at once, also while another question is running. Who asks for one that is being worked out gets
+    that one.
     """
+    question = (_report_file_stamps(), tuple(sorted(choices.items())))
+    ranking = _KEPT_RANKINGS.get(question)
+    if ranking is None:
+        with _KEPT_RANKINGS_LOCK:  # who asks for the same ranking meanwhile gets this one
+            ranking = _KEPT_RANKINGS.get(question)
+            if ranking is None:
+                with _REPORT_LOCK:
+                    ranking = _work_out_ranking(**choices)
+                ranking["asked"] = time.perf_counter()
+                if ranking["rows"].height <= MAX_KEPT_RANKING_ROWS:
+                    while len(_KEPT_RANKINGS) >= MAX_KEPT_RANKINGS:
+                        del _KEPT_RANKINGS[min(_KEPT_RANKINGS, key=lambda q: _KEPT_RANKINGS[q]["asked"])]
+                    _KEPT_RANKINGS[question] = ranking
+                return ranking, False
+    ranking["asked"] = time.perf_counter()
+    return ranking, True
 
-    @functools.wraps(report)
-    def answer(**choices) -> dict:
-        # "Last 1 year" is another list tomorrow.
-        today = date.today() if choices["date_range"] else None
-        question = (today, _report_file_stamps(), tuple(sorted(choices.items())))
-        kept = _KEPT_REPORTS.get(question)
-        if kept is None:
-            with _KEPT_REPORTS_LOCK:  # who asks for the same list meanwhile gets this one
-                kept = _KEPT_REPORTS.get(question)
-                if kept is None:
-                    finished = report(**choices)
-                    if len(finished["rows"]) <= MAX_KEPT_REPORT_ROWS:
-                        while len(_KEPT_REPORTS) >= MAX_KEPT_REPORTS:
-                            del _KEPT_REPORTS[min(_KEPT_REPORTS, key=lambda q: _KEPT_REPORTS[q]["asked"])]
-                        _KEPT_REPORTS[question] = {"answer": finished, "asked": time.perf_counter()}
-                    return finished
-        kept["asked"] = time.perf_counter()
-        finished = kept["answer"]
-        return {**finished, "perf": {**finished["perf"], "source": "kept answer"}, "server": _server_runtime_info()}
 
-    return answer
+def _leaderboard_sql(rating_type: str, meta: dict) -> str:
+    """The prepared list for players or pairs, its macros not filled in yet."""
+    favorites = _acbl_favorites()
+    return vetted_prompt_sql(favorites, button_prompt_ids(favorites, "Leaderboard", meta)[0])
+
+
+def _work_out_ranking(
+    *,
+    club_or_tournament: str,
+    rating_type: str,
+    min_sessions: int,
+    rating_method: str,
+    elo_rating_type: str,
+    date_from: datetime | None,
+    online_filter: str,
+    strata: str,
+    prior_sessions: int,
+    platinum_events: bool,
+    foresight: bool,
+    field_skills_on: bool,
+) -> dict:
+    """Scan the boards and rank everyone with enough sessions. The caller holds _REPORT_LOCK."""
+    t_start = time.perf_counter()
+    source_path = _parquet_source_for(club_or_tournament)
+    full_df = _load_full_frame(club_or_tournament)
+    t_loaded = time.perf_counter()
+    con = _get_db_connection()
+    input_rows, date_range = _prepare_self_view(
+        con, full_df, source_path, date_from, online_filter, strata,
+        platinum_events=platinum_events,
+        club_or_tournament=club_or_tournament,
+    )
+    t_filtered = time.perf_counter()
+    view = (club_or_tournament, str(date_from), online_filter, strata, platinum_events)
+    try:
+        prior_anchor = _shrinkage_anchor(
+            _load_shrinkage_meta(club_or_tournament), "player" if rating_type == "Players" else "pair"
+        )
+        meta = acbl_favorites_meta(
+            top_n=ALL_ROWS,
+            min_sessions=min_sessions,
+            rating_method=rating_method,
+            elo_rating_type=elo_rating_type,
+            rating_type=rating_type,
+            prior_anchor=prior_anchor,
+            prior_sessions=prior_sessions,
+            min_skill_z=SKILL_GATE_DISABLED,
+            club_or_tournament=club_or_tournament,
+        )
+        sql = _leaderboard_sql(rating_type, meta)
+        rounded = "ROUND(Skill_Z, 3) AS Skill_Z,"
+        if sql.count(rounded) != 1:
+            raise RuntimeError(f"The prepared {rating_type} list has no single {rounded!r}")
+        with _DB_LOCK:
+            if rating_type == "Players":
+                _register_acbl_clone_ratings(
+                    con, source_path=source_path, elo_rating_type=elo_rating_type, cache_key=view,
+                )
+            else:
+                register_clone_ratings(con, empty_clone_ratings())
+            rows, _ = run_sql(con, sql.replace(rounded, f"{rounded} Skill_Z AS {_EXACT_SKILL},"), meta)
+            rows, pool = acbl_shadows.split_pool(rows)
+            foresight_stats, foresight_status = None, {}
+            if foresight:
+                foresight_stats, foresight_status = _acbl_foresight_stats(
+                    con,
+                    source_path=source_path,
+                    columns=set(full_df.columns),
+                    rating_type=rating_type,
+                    elo_rating_type=elo_rating_type,
+                    cache_key=view,
+                )
+            session_ids = con.sql(
+                "SELECT DISTINCT CAST(session_id AS VARCHAR) AS session_id FROM self"
+            ).pl()
+            field_stats, field_status = None, {}
+            if field_skills_on:
+                field_stats, field_status = _acbl_field_stats(
+                    con,
+                    club_or_tournament=club_or_tournament,
+                    rating_type=rating_type,
+                    session_ids=session_ids,
+                    cache_key=view,
+                )
+    finally:
+        _teardown_self_view(con)
+        _reset_duckdb_connection()
+    t_ranked = time.perf_counter()
+
+    def with_all_columns(some: pl.DataFrame) -> pl.DataFrame:
+        """These rows of the ranking with the columns that come from other files."""
+        some = _attach_award_columns(
+            some,
+            club_or_tournament=club_or_tournament,
+            rating_type=rating_type,
+            session_ids=session_ids.get_column("session_id").to_list(),
+        )
+        some = _attach_crossover_columns(
+            some,
+            club_or_tournament=club_or_tournament,
+            rating_type=rating_type,
+            date_from=date_from,
+            online_filter=online_filter,
+            rating_method=rating_method,
+            elo_rating_type=elo_rating_type,
+            prior_sessions=prior_sessions,
+            strata=strata,
+        )
+        id_column = "Player_ID" if rating_type == "Players" else "Pair_IDs"
+        if foresight_stats is not None and not some.is_empty():
+            some = attach_foresight(some, foresight_stats, id_column=id_column, after="Skill_Z")
+        if field_stats is not None and not some.is_empty():
+            some = field_skills.attach_field(some, field_stats, id_column=id_column)
+        return some.sort(_rank_column(rating_type))  # the joins need not keep the order
+
+    long = rows.height > MAX_KEPT_RANKING_ROWS
+    ranking = {
+        "rows": rows if long else with_all_columns(rows),
+        "with_all_columns": with_all_columns if long else None,
+        "pool": pool,
+        "prior_anchor": prior_anchor,
+        "input_rows": input_rows,
+        "date_range": date_range,
+        "foresight_status": foresight_status,
+        "field_status": field_status,
+        "masterpoint_colors": _award_note(club_or_tournament),
+        "seconds": {
+            "load_seconds": round(t_loaded - t_start, 3),
+            "filter_seconds": round(t_filtered - t_loaded, 3),
+            "sql_seconds": round(t_ranked - t_filtered, 3),
+            "crossover_seconds": round(time.perf_counter() - t_ranked, 3),
+        },
+    }
+    gc.collect()
+    _malloc_trim()
+    print(
+        f"[acbl-api] ranked {club_or_tournament}/{rating_type} "
+        f"({rows.height} rows, mem {_cgroup_mem_summary()})",
+        flush=True,
+    )
+    return ranking
+
+
+def _rank_column(rating_type: str) -> str:
+    return "Player_Elo_Rank" if rating_type == "Players" else "Pair_Elo_Rank"
+
+
+def _above_skill_gate(rows: pl.DataFrame, rating_type: str, min_skill_z: float) -> pl.DataFrame:
+    """The rows above the skill gate, their ranks counted anew, as in the last step of the prepared list's SQL."""
+    if min_skill_z > SKILL_GATE_DISABLED:
+        rank_column = _rank_column(rating_type)
+        rows = rows.filter(pl.col(_EXACT_SKILL) >= min_skill_z)
+        rows = rows.with_columns(pl.int_range(1, pl.len() + 1, dtype=rows.schema[rank_column]).alias(rank_column))
+    return rows.drop(_EXACT_SKILL)
 
 
 @app.get("/acbl/report")
-@_keep_finished_reports
 def acbl_report(
     club_or_tournament: str = Query(..., pattern="^(club|tournament)$"),
     rating_type: str = Query(..., pattern="^(Players|Pairs)$"),
@@ -2157,276 +2313,153 @@ def acbl_report(
         ),
     ),
 ) -> dict:
-    with _REPORT_LOCK:
-        started_at = datetime.now()
-        t0 = time.perf_counter()
-        try:
-            t_parse_start = time.perf_counter()
-            _reject_club_platinum(club_or_tournament, platinum_events)
-            # A player search (name, number, masterpoints band) filters after the leaderboard SQL,
-            # which ends in the skill gate and LIMIT top_n: rank the whole field first, as FFBridge
-            # does (audit 2026-12-03 R2: a real player came back with no rows).
-            identity_search = any(
-                str(value or "").strip() not in ("", "All")
-                for value in (player_name, player_number, masterpoints_range)
-            )
-            output_top_n = top_n
-            if identity_search:
-                top_n = IDENTITY_SEARCH_TOP_N
-                if min_skill_z is None:
-                    min_skill_z = SKILL_GATE_DISABLED
-            if min_skill_z is None:
-                min_skill_z = default_min_skill_z(club_or_tournament)
-            effective_date_from = date_from or (
-                acbl_date_from_for_range(date_range) if date_range else None
-            )
-            parsed_date_from = (
-                None if not effective_date_from else datetime.fromisoformat(effective_date_from)
-            )
-            t_parse_end = time.perf_counter()
+    started_at = datetime.now()
+    t0 = time.perf_counter()
+    try:
+        _reject_club_platinum(club_or_tournament, platinum_events)
+        # A player search (name, number, masterpoints band) looks through the whole ranking.
+        identity_search = any(
+            str(value or "").strip() not in ("", "All")
+            for value in (player_name, player_number, masterpoints_range)
+        )
+        if min_skill_z is None:
+            min_skill_z = SKILL_GATE_DISABLED if identity_search else default_min_skill_z(club_or_tournament)
+        effective_date_from = date_from or (
+            acbl_date_from_for_range(date_range) if date_range else None
+        )
+        ranking, kept = _ranking_for(
+            club_or_tournament=club_or_tournament,
+            rating_type=rating_type,
+            min_sessions=min_sessions,
+            rating_method=rating_method,
+            elo_rating_type=elo_rating_type,
+            date_from=datetime.fromisoformat(effective_date_from) if effective_date_from else None,
+            online_filter=online_filter,
+            strata=strata,
+            prior_sessions=prior_sessions,
+            platinum_events=platinum_events,
+            foresight=foresight,
+            field_skills_on=field_skills_on,
+        )
 
-            t_load_start = time.perf_counter()
-            source_path = _parquet_source_for(club_or_tournament)
-            full_df = _load_full_frame(club_or_tournament)
-            t_load_end = time.perf_counter()
-
-            t_filter_start = time.perf_counter()
-            con = _get_db_connection()
-            input_rows, date_range = _prepare_self_view(
-                con, full_df, source_path, parsed_date_from, online_filter, strata,
-                platinum_events=platinum_events,
-                club_or_tournament=club_or_tournament,
+        t_select = time.perf_counter()
+        prior_anchor = ranking["prior_anchor"]
+        result_df = _above_skill_gate(ranking["rows"], rating_type, min_skill_z)
+        leaderboard_pool = ranking["pool"] if result_df.height else None
+        result_df = filter_acbl_leaderboard(
+            result_df,
+            rating_type=rating_type,
+            player_name=player_name,
+            player_number=player_number,
+            masterpoints_range=masterpoints_range,
+        ).head(top_n)
+        if ranking["with_all_columns"] is not None:
+            with _REPORT_LOCK:
+                result_df = ranking["with_all_columns"](result_df)
+        replay_ids = acbl_shadows.parse_ids(replays)
+        replay_note = _replay_robot_note(
+            replay_ids, rating_type=rating_type, identity_search=identity_search,
+            platinum_events=platinum_events, pool=leaderboard_pool,
+        )
+        replay_infos: list[dict] = []
+        shadow_ratings = acbl_shadows.load_ratings(acbl_shadows.data_dir(DATA_ROOT)) if replay_ids else None
+        if replay_ids and replay_note is None:
+            result_df, replay_infos = acbl_shadows.shadow_rows(
+                result_df, shadow_ratings, "club" if club_or_tournament == "club" else "tournament",
+                replay_ids, leaderboard_pool, prior_anchor, prior_sessions, top_n,
+                display_scale(club_or_tournament, "player"),
             )
-            t_filter_end = time.perf_counter()
-
-            t_sql_start = time.perf_counter()
-            try:
-                shrinkage_meta = _load_shrinkage_meta(club_or_tournament)
-                anchor_kind = "player" if rating_type == "Players" else "pair"
-                prior_anchor = _shrinkage_anchor(shrinkage_meta, anchor_kind)
-                favorites = _acbl_favorites()
-                meta = acbl_favorites_meta(
-                    top_n=top_n,
-                    min_sessions=min_sessions,
-                    rating_method=rating_method,
-                    elo_rating_type=elo_rating_type,
-                    rating_type=rating_type,
-                    prior_anchor=prior_anchor,
-                    prior_sessions=prior_sessions,
-                    min_skill_z=min_skill_z,
-                    club_or_tournament=club_or_tournament,
-                )
-                prompt_ids = button_prompt_ids(favorites, "Leaderboard", meta)
-                with _DB_LOCK:
-                    if rating_type == "Players":
-                        _register_acbl_clone_ratings(
-                            con,
-                            source_path=source_path,
-                            elo_rating_type=elo_rating_type,
-                            cache_key=(
-                                club_or_tournament,
-                                str(parsed_date_from),
-                                online_filter,
-                                strata,
-                                platinum_events,
-                            ),
-                        )
-                    else:
-                        register_clone_ratings(con, empty_clone_ratings())
-                    result_df, generated_sql = run_favorite(
-                        con, favorites, prompt_ids[0], meta
-                    )
-                    result_df, leaderboard_pool = acbl_shadows.split_pool(result_df)
-                    foresight_stats, foresight_status = None, {}
-                    if foresight:
-                        foresight_stats, foresight_status = _acbl_foresight_stats(
-                            con,
-                            source_path=source_path,
-                            columns=set(full_df.columns),
-                            rating_type=rating_type,
-                            elo_rating_type=elo_rating_type,
-                            cache_key=(
-                                club_or_tournament,
-                                str(parsed_date_from),
-                                online_filter,
-                                strata,
-                                platinum_events,
-                            ),
-                        )
-                    session_ids_df = con.sql(
-                        "SELECT DISTINCT CAST(session_id AS VARCHAR) AS session_id FROM self"
-                    ).pl()
-                    field_stats, field_status = None, {}
-                    if field_skills_on:
-                        field_stats, field_status = _acbl_field_stats(
-                            con,
-                            club_or_tournament=club_or_tournament,
-                            rating_type=rating_type,
-                            session_ids=session_ids_df,
-                            cache_key=(
-                                club_or_tournament,
-                                str(parsed_date_from),
-                                online_filter,
-                                strata,
-                                platinum_events,
-                            ),
-                        )
-            finally:
-                _teardown_self_view(con)
-                _reset_duckdb_connection()
-            t_sql_end = time.perf_counter()
-
-            t_xover_start = time.perf_counter()
-            result_df = _attach_award_columns(
-                result_df,
-                club_or_tournament=club_or_tournament,
-                rating_type=rating_type,
-                session_ids=session_ids_df.get_column("session_id").to_list(),
-            )
-            result_df = _attach_crossover_columns(
-                result_df,
-                club_or_tournament=club_or_tournament,
-                rating_type=rating_type,
-                date_from=parsed_date_from,
-                online_filter=online_filter,
-                rating_method=rating_method,
-                elo_rating_type=elo_rating_type,
-                prior_sessions=prior_sessions,
-                strata=strata,
-            )
-            if foresight_stats is not None and not result_df.is_empty():
-                result_df = attach_foresight(
-                    result_df,
-                    foresight_stats,
-                    id_column="Player_ID" if rating_type == "Players" else "Pair_IDs",
-                    after="Skill_Z",
-                )
-            if field_stats is not None and not result_df.is_empty():
-                result_df = field_skills.attach_field(
-                    result_df, field_stats, id_column="Player_ID" if rating_type == "Players" else "Pair_IDs",
-                )
-            result_df = filter_acbl_leaderboard(
-                result_df,
-                rating_type=rating_type,
-                player_name=player_name,
-                player_number=player_number,
-                masterpoints_range=masterpoints_range,
-            )
-            if identity_search:
-                result_df = result_df.head(output_top_n)
-            replay_ids = acbl_shadows.parse_ids(replays)
-            replay_note = _replay_robot_note(
-                replay_ids, rating_type=rating_type, identity_search=identity_search,
-                platinum_events=platinum_events, pool=leaderboard_pool,
-            )
-            replay_infos: list[dict] = []
-            shadow_ratings = acbl_shadows.load_ratings(acbl_shadows.data_dir(DATA_ROOT)) if replay_ids else None
-            if replay_ids and replay_note is None:
-                result_df, replay_infos = acbl_shadows.shadow_rows(
-                    result_df, shadow_ratings, "club" if club_or_tournament == "club" else "tournament",
-                    replay_ids, leaderboard_pool, prior_anchor, prior_sessions, output_top_n,
-                    display_scale(club_or_tournament, "player"),
-                )
-                if not replay_infos:
-                    replay_note = "No replay-robot rating for this venue yet."
-            t_xover_end = time.perf_counter()
-
-            t_serialize_start = time.perf_counter()
-            result_rows = result_df.to_dicts()
-            t_serialize_end = time.perf_counter()
-
-            ended_at = datetime.now()
-            elapsed = (ended_at - started_at).total_seconds()
-            output_rows = len(result_df)
-            perf = {
-                "source": "local",
-                "parse_seconds": round(t_parse_end - t_parse_start, 3),
-                "load_seconds": round(t_load_end - t_load_start, 3),
-                "filter_seconds": round(t_filter_end - t_filter_start, 3),
-                "sql_seconds": round(t_sql_end - t_sql_start, 3),
-                "crossover_seconds": round(t_xover_end - t_xover_start, 3),
-                "serialize_seconds": round(t_serialize_end - t_serialize_start, 3),
-                "input_rows": input_rows,
-                "output_rows": output_rows,
-            }
-            response_payload = {
-                "rows": result_rows,
-                "generated_sql": generated_sql,
-                "date_range": date_range,
-                "row_count": output_rows,
-                "started_at": started_at.isoformat(),
-                "ended_at": ended_at.isoformat(),
-                "elapsed_seconds": elapsed,
-                "moving_avg_days": moving_avg_days,
-                "shrinkage": {
-                    "prior_sessions": int(prior_sessions),
-                    "prior_anchor": prior_anchor,
-                    "applied": prior_anchor is not None and prior_sessions > 0,
-                    "kind": anchor_kind,
-                },
-                "skill_gate": {
-                    "min_skill_z": float(min_skill_z),
-                    "default_min_skill_z": default_min_skill_z(club_or_tournament),
-                    "applied": min_skill_z > SKILL_GATE_DISABLED,
-                    "metric": "pool z-score of DD_Tricks_Diff + Par_Suit + Par_Contract",
-                },
-                "quality_metric_definitions": QUALITY_METRIC_DEFINITIONS,
-        "board_column_notes": BOARD_COLUMN_NOTES,
-                "foresight": {
-                    "applied": bool(foresight),
-                    "status": foresight_status,
-                    "metric_definitions": FORESIGHT_METRIC_DEFINITIONS if foresight else {},
-                },
-                "platinum_events": {
-                    "applied": bool(platinum_events),
-                    "event_count": (
-                        len(platinum_event_ids(_cached_platinum_events()))
-                        if platinum_events else 0
-                    ),
-                    "events": (
-                        _cached_platinum_events().to_dicts() if platinum_events else []
-                    ),
-                },
-                "field_skills": {
-                    "applied": bool(field_skills_on),
-                    "status": field_status,
-                    "min_boards": field_skills.FIELD_MIN_BOARDS,
-                    "metric_definitions": field_skills.FIELD_METRIC_DEFINITIONS if field_skills_on else {},
-                },
-                "replay_robots": {
-                    "requested": [acbl_shadows.SHADOW_ROBOTS[i]["short"] for i in replay_ids],
-                    "applied": bool(replay_infos),
-                    "robots": replay_infos,
-                    "note": replay_note,
-                    "caveats": acbl_shadows.CAVEATS if replay_ids else [],
-                    "built_at": (shadow_ratings or {}).get("built_at"),
-                },
-                "pool": leaderboard_pool,
-                "masterpoint_colors": _award_note(club_or_tournament),
-                "perf": perf,
-                "server": _server_runtime_info(),
-            }
-            del result_df
-            gc.collect()
-            _malloc_trim()
-            print(
-                f"[acbl-api] report {club_or_tournament}/{rating_type} done "
-                f"({output_rows} rows, mem {_cgroup_mem_summary()})",
-                flush=True,
-            )
-            response_payload["perf"]["total_seconds"] = round(time.perf_counter() - t0, 3)
-            return response_payload
-        except HTTPException:
-            raise
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except Exception as exc:
-            print(
-                f"[acbl-api] report failed {club_or_tournament}/{rating_type}: "
-                f"{exc!r} mem {_cgroup_mem_summary()}",
-                flush=True,
-            )
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+            if not replay_infos:
+                replay_note = "No replay-robot rating for this venue yet."
+        result_rows = result_df.to_dicts()
+        meta = acbl_favorites_meta(
+            top_n=ALL_ROWS if identity_search else top_n,
+            min_sessions=min_sessions,
+            rating_method=rating_method,
+            elo_rating_type=elo_rating_type,
+            rating_type=rating_type,
+            prior_anchor=prior_anchor,
+            prior_sessions=prior_sessions,
+            min_skill_z=min_skill_z,
+            club_or_tournament=club_or_tournament,
+        )
+        ended_at = datetime.now()
+        return {
+            "rows": result_rows,
+            "generated_sql": normalize_from_self(process_sql_macros(_leaderboard_sql(rating_type, meta), meta)),
+            "date_range": ranking["date_range"],
+            "row_count": len(result_rows),
+            "started_at": started_at.isoformat(),
+            "ended_at": ended_at.isoformat(),
+            "elapsed_seconds": (ended_at - started_at).total_seconds(),
+            "moving_avg_days": moving_avg_days,
+            "shrinkage": {
+                "prior_sessions": int(prior_sessions),
+                "prior_anchor": prior_anchor,
+                "applied": prior_anchor is not None and prior_sessions > 0,
+                "kind": "player" if rating_type == "Players" else "pair",
+            },
+            "skill_gate": {
+                "min_skill_z": float(min_skill_z),
+                "default_min_skill_z": default_min_skill_z(club_or_tournament),
+                "applied": min_skill_z > SKILL_GATE_DISABLED,
+                "metric": "pool z-score of DD_Tricks_Diff + Par_Suit + Par_Contract",
+            },
+            "quality_metric_definitions": QUALITY_METRIC_DEFINITIONS,
+            "board_column_notes": BOARD_COLUMN_NOTES,
+            "foresight": {
+                "applied": bool(foresight),
+                "status": ranking["foresight_status"],
+                "metric_definitions": FORESIGHT_METRIC_DEFINITIONS if foresight else {},
+            },
+            "platinum_events": {
+                "applied": bool(platinum_events),
+                "event_count": (
+                    len(platinum_event_ids(_cached_platinum_events()))
+                    if platinum_events else 0
+                ),
+                "events": (
+                    _cached_platinum_events().to_dicts() if platinum_events else []
+                ),
+            },
+            "field_skills": {
+                "applied": bool(field_skills_on),
+                "status": ranking["field_status"],
+                "min_boards": field_skills.FIELD_MIN_BOARDS,
+                "metric_definitions": field_skills.FIELD_METRIC_DEFINITIONS if field_skills_on else {},
+            },
+            "replay_robots": {
+                "requested": [acbl_shadows.SHADOW_ROBOTS[i]["short"] for i in replay_ids],
+                "applied": bool(replay_infos),
+                "robots": replay_infos,
+                "note": replay_note,
+                "caveats": acbl_shadows.CAVEATS if replay_ids else [],
+                "built_at": (shadow_ratings or {}).get("built_at"),
+            },
+            "pool": leaderboard_pool,
+            "masterpoint_colors": ranking["masterpoint_colors"],
+            "perf": {
+                # A kept ranking took no seconds this time.
+                "source": "kept ranking" if kept else "local",
+                **(dict.fromkeys(ranking["seconds"], 0.0) if kept else ranking["seconds"]),
+                "serialize_seconds": round(time.perf_counter() - t_select, 3),
+                "input_rows": ranking["input_rows"],
+                "output_rows": len(result_rows),
+                "total_seconds": round(time.perf_counter() - t0, 3),
+            },
+            "server": _server_runtime_info(),
+        }
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        print(
+            f"[acbl-api] report failed {club_or_tournament}/{rating_type}: "
+            f"{exc!r} mem {_cgroup_mem_summary()}",
+            flush=True,
+        )
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.get("/acbl/favorites")
