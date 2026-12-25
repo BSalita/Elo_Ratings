@@ -40,6 +40,7 @@ from elo_favorites import (
     load_favorites,
     run_favorite,
     run_sql,
+    sql_time_limit,
 )
 from foresight import (
     FORESIGHT_METRIC_DEFINITIONS,
@@ -47,7 +48,9 @@ from foresight import (
     attach_foresight,
 )
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import re
 
@@ -170,11 +173,38 @@ _FRAME_DATE_BOUNDS: dict[str, tuple[datetime | None, datetime | None]] = {}
 _PLATINUM_EVENTS_CACHE: pl.DataFrame | None = None
 
 import threading as _threading
+
+
+class _TimedLock:
+    """A lock that knows how long it has been held: /health says how long the running question has been taking."""
+
+    def __init__(self) -> None:
+        self._lock = _threading.Lock()
+        self._since: float | None = None
+
+    def __enter__(self) -> "_TimedLock":
+        self._lock.acquire()
+        self._since = time.monotonic()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self._since = None
+        self._lock.release()
+
+    def held_seconds(self) -> float:
+        since = self._since
+        return 0.0 if since is None else time.monotonic() - since
+
+
 _DB_LOCK = _threading.Lock()
 _FRAME_LOCK = _threading.Lock()
 # Serialize report/detail handlers so Club↔Tournament toggles cannot overlap two
 # full-frame loads (~34 GB Club + reload) and OOM the container.
-_REPORT_LOCK = _threading.Lock()
+_REPORT_LOCK = _TimedLock()
+# /health answers 503 when a question has been running this long: longer than the first load of the club file
+# (1 to 2 minutes) and an SQL question up to its limit (sql_time_limit) together.
+BLOCKED_AFTER_ENV = "ACBL_BLOCKED_AFTER_S"
+DEFAULT_BLOCKED_AFTER_S = 300
 _DB_CON: duckdb.DuckDBPyConnection | None = None
 
 app = FastAPI(title="ACBL Elo API", version="1.2.0")
@@ -1838,14 +1868,18 @@ def _attach_crossover_columns(
     return _insert_column_after(out, elo_col, count_col)
 
 
-@app.get("/health")
-def health() -> dict:
+@app.get("/health", response_model=None)
+def health() -> dict | JSONResponse:
+    """Status "ok", or HTTP 503 with "blocked" when a question has been running for too long."""
     from streamlitlib.memory_usage import get_memory_usage_dict
 
+    held = _REPORT_LOCK.held_seconds()
+    blocked = held > float(os.environ.get(BLOCKED_AFTER_ENV) or DEFAULT_BLOCKED_AFTER_S)
     runtime = _server_runtime_info()
-    return {
-        "status": "ok",
+    payload = {
+        "status": "blocked" if blocked else "ok",
         "service": "acbl-api",
+        "question_running_seconds": round(held, 1),
         "api_version": app.version,
         "memory": get_memory_usage_dict(),
         "server": runtime,
@@ -1875,6 +1909,7 @@ def health() -> dict:
         "quality_metric_definitions": QUALITY_METRIC_DEFINITIONS,
         "board_column_notes": BOARD_COLUMN_NOTES,
     }
+    return JSONResponse(jsonable_encoder(payload), status_code=503) if blocked else payload
 
 
 def _register_acbl_clone_ratings(
@@ -2407,7 +2442,8 @@ def acbl_sql(
                         )
                     else:
                         register_clone_ratings(con, empty_clone_ratings())
-                    result_df, generated_sql = run_sql(con, sql, meta)
+                    with sql_time_limit(con):
+                        result_df, generated_sql = run_sql(con, sql, meta, max_rows=MAX_ACBL_SQL_ROWS)
             finally:
                 _teardown_self_view(con)
                 _reset_duckdb_connection()

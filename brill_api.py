@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field
 
 import brill_shadows
 import elo_brill
+from elo_favorites import sql_time_limit
 
 # Full paths, not a prefix: MortyBridgeMCP's drift and coverage tests read the route strings.
 router = APIRouter(tags=["brill-elo"])
@@ -495,7 +496,8 @@ def run_sql(sql: str, event: str, scoring: str, date_range: str, date_from: Opti
         con.register("sessions", sessions.to_arrow())
         con.register("leaderboard", table.to_arrow())
         try:
-            result = con.sql(f"SELECT * FROM ({cleaned}) AS q LIMIT {int(limit) + 1}").pl()
+            with sql_time_limit(con):
+                result = con.sql(f"SELECT * FROM ({cleaned}) AS q LIMIT {int(limit) + 1}").pl()
         except duckdb.Error as exc:
             raise ValueError(f"SQL error: {exc}") from exc
     finally:

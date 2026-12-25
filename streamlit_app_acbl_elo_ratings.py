@@ -271,6 +271,9 @@ def _fetch_remote_sql(sql: str, ctx: dict) -> tuple[pl.DataFrame, str]:
         json={"sql": sql},
         timeout=(timeout_connect, timeout_read),
     )
+    if response.status_code == 422:
+        # The service says what is wrong with the query, also when it was stopped for taking too long.
+        raise ValueError(response.json()["detail"])
     response.raise_for_status()
     payload = response.json()
     return pl.DataFrame(payload.get("rows", [])), str(payload.get("generated_sql") or sql)

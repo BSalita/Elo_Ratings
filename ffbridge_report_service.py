@@ -40,6 +40,7 @@ from elo_favorites import (
     load_favorites,
     run_favorite,
     run_sql,
+    sql_time_limit,
 )
 from elo_session_common import results_url_status
 from ffbridge_quality_pipeline import (
@@ -1870,7 +1871,8 @@ def run_elo_sql(
                 con,
                 compute_clone_ratings(results_df, score=score),
             )
-        table, generated_sql = run_sql(con, cleaned, fav_meta)
+        with sql_time_limit(con):
+            table, generated_sql = run_sql(con, cleaned, fav_meta, max_rows=row_limit)
     finally:
         con.close()
     if table.height > row_limit:
@@ -2364,7 +2366,8 @@ def run_player_history_sql(
         connection.execute("SET enable_external_access=false")
         connection.execute("SET lock_configuration=true")
         try:
-            result = connection.sql(cleaned).pl()
+            with sql_time_limit(connection):
+                result = connection.sql(cleaned).limit(limit + 1).pl()
         except duckdb.Error as exc:
             raise ValueError(str(exc)) from exc
     finally:

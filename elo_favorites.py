@@ -6,17 +6,22 @@ Python prepares DuckDB table ``self`` and a meta dict. Ranking recipes live in
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import duckdb
 import polars as pl
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 DUCKDB_THREADS = 8
+# A caller's SQL is stopped after this many seconds.
+SQL_TIMEOUT_ENV = "ELO_SQL_TIMEOUT_S"
+DEFAULT_SQL_TIMEOUT_S = 60
 
 MACRO_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -244,16 +249,54 @@ def lint_favorites(organization: str, favorites: dict[str, Any] | None = None) -
     return errors
 
 
+@contextlib.contextmanager
+def sql_time_limit(con: duckdb.DuckDBPyConnection, seconds: float | None = None) -> Iterator[None]:
+    """Stop what ``con`` runs in this block after ``seconds``; the caller gets a ValueError that says so.
+
+    Interrupts again until the block ends, because an interrupt between two statements is lost.
+    """
+    if seconds is None:
+        seconds = float(os.environ.get(SQL_TIMEOUT_ENV) or DEFAULT_SQL_TIMEOUT_S)
+    done = threading.Event()
+
+    def watch() -> None:
+        if done.wait(seconds):
+            return
+        con.interrupt()
+        while not done.wait(0.25):
+            con.interrupt()
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        yield
+    except duckdb.InterruptException as exc:
+        raise ValueError(
+            f"The query was stopped after {seconds:g} seconds. Read fewer rows (a shorter date range, "
+            "one event type) or join less."
+        ) from exc
+    finally:
+        done.set()
+        watcher.join()  # before the caller closes con
+
+
 def run_sql(
     con: duckdb.DuckDBPyConnection,
     sql: str,
     meta: dict[str, Any],
+    *,
+    max_rows: int | None = None,
 ) -> tuple[pl.DataFrame, str]:
+    """Run ``sql`` with its macros filled in. ``max_rows``: cut inside DuckDB, to one row more than
+    asked so the caller can tell that rows are missing, instead of copying the whole answer to memory."""
     substituted = normalize_from_self(process_sql_macros(sql, meta))
     leftover = extract_macros(substituted)
     if leftover:
         raise ValueError(f"Unsubstituted favorites macros: {sorted(leftover)}")
-    return con.sql(substituted).pl(), substituted
+    relation = con.sql(substituted)
+    if max_rows is not None:
+        relation = relation.limit(max_rows + 1)
+    return relation.pl(), substituted
 
 
 def run_favorite(
