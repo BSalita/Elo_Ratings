@@ -8,6 +8,10 @@ joined in the report/detail API.
 Event totals use the max award per (player, event, color) so a multi-session
 final is not counted four times. Session grids show the award listed on that
 session.
+
+``session_id`` is ACBL's own session number, as in the Elo parquets. For club
+games ``event_id`` is the number of the results page; the two were the same
+until 28 April 2026 and have differed since.
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ import argparse
 import json
 import os
 import pathlib
-from datetime import datetime
+from datetime import date, datetime
 from typing import Iterable
 
 import polars as pl
@@ -133,7 +137,6 @@ def awards_from_club_event(event: dict) -> list[dict]:
     event_id = event.get("id")
     if event_id is None:
         return []
-    sid = str(event_id).strip()
     rows: list[dict] = []
     for session in event.get("sessions") or []:
         for section in session.get("sections") or []:
@@ -151,8 +154,8 @@ def awards_from_club_event(event: dict) -> list[dict]:
                         pigments.extend(award.get("pigment") or [])
                     for pigment in pigments:
                         row = _award_row(
-                            session_id=sid,
-                            event_id=sid,
+                            session_id=session["id"],
+                            event_id=event_id,
                             player_id=player_id,
                             pair_ids=pair_ids,
                             mp_color=pigment.get("color"),
@@ -204,10 +207,7 @@ def extract_club_awards(details_files: Iterable[pathlib.Path]) -> pl.DataFrame:
 
 
 def extract_club_awards_from_parquet(club_parquet_dir: pathlib.Path) -> pl.DataFrame:
-    """Join club pigment/award tables into the compact sidecar schema.
-
-    Club Elo uses ``session_id == event_id``, so both columns are the event id.
-    """
+    """Join club pigment/award tables into the compact sidecar schema."""
     started = datetime.now()
     color = pl.col("color").cast(pl.Utf8).str.strip_chars().str.to_titlecase()
     pigment = (
@@ -264,7 +264,7 @@ def extract_club_awards_from_parquet(club_parquet_dir: pathlib.Path) -> pl.DataF
         .join(sections, on="section_id", how="inner")
         .join(sessions, on="session_id", how="inner")
         .select(
-            pl.col("event_id").alias("session_id"),
+            pl.col("session_id"),
             pl.col("event_id"),
             pl.col("player_id"),
             pl.col("pair_ids").fill_null(""),
@@ -414,11 +414,15 @@ def attach_award_totals(
     *,
     rating_type: str,
     session_ids: Iterable[str] | None = None,
+    complete: bool = True,
 ) -> pl.DataFrame:
-    """Add Platinum/Gold/Red/Black totals after MasterPoints / Avg_MPs."""
-    zeros = leaderboard.with_columns(
-        [pl.lit(0.0).alias(color) for color in AWARD_COLORS]
-    )
+    """Add Platinum/Gold/Red/Black totals after MasterPoints / Avg_MPs.
+
+    ``complete``: the sidecar covers all counted games, so a player without points has 0. Otherwise his
+    cells stay empty, because the points of his games may just be missing.
+    """
+    without_points = pl.lit(0.0 if complete else None, dtype=pl.Float64)
+    zeros = leaderboard.with_columns([without_points.alias(color) for color in AWARD_COLORS])
     if leaderboard.is_empty() or awards.is_empty():
         return _insert_award_columns(zeros)
     scoped = _scope_awards_to_sessions(awards, session_ids)
@@ -441,7 +445,7 @@ def attach_award_totals(
     attached = (
         leaderboard.with_columns(pl.col(join_column).cast(pl.Utf8))
         .join(totals.with_columns(pl.col(join_column).cast(pl.Utf8)), on=join_column, how="left")
-        .with_columns([pl.col(color).fill_null(0).cast(pl.Float64) for color in AWARD_COLORS])
+        .with_columns([pl.col(color).fill_null(without_points).cast(pl.Float64) for color in AWARD_COLORS])
     )
     return _insert_award_columns(attached)
 
@@ -452,11 +456,16 @@ def attach_session_awards(
     *,
     player_id: str | None = None,
     pair_ids: str | None = None,
+    covered_until: date | None = None,
 ) -> pl.DataFrame:
-    """Broadcast session award colors onto board-level detail rows."""
+    """Broadcast session award colors onto board-level detail rows.
+
+    A session without points has 0 up to ``covered_until`` (the sidecar's last day) and empty cells after it.
+    """
     if detail.is_empty() or "Session" not in detail.columns:
         return detail
-    zeros = detail.with_columns([pl.lit(0.0).alias(color) for color in AWARD_COLORS])
+    without_points = pl.when(pl.col("Date").cast(pl.Date) <= pl.lit(covered_until, dtype=pl.Date)).then(0.0)
+    zeros = detail.with_columns([without_points.alias(color) for color in AWARD_COLORS])
     if awards.is_empty():
         return zeros
     scoped = awards
@@ -475,7 +484,7 @@ def attach_session_awards(
         .drop("_award_session")
     )
     return attached.with_columns(
-        [pl.col(color).fill_null(0).cast(pl.Float64) for color in AWARD_COLORS]
+        [pl.coalesce(pl.col(color), without_points).cast(pl.Float64).alias(color) for color in AWARD_COLORS]
     )
 
 
@@ -545,9 +554,27 @@ def load_awards_for_players(
     return frame
 
 
+def awards_covered_until(
+    data_root: pathlib.Path, club_or_tournament: str, session_days: pl.LazyFrame,
+) -> date | None:
+    """Day of the last rated game that has points in the sidecar. ``session_days``: session_id and Date."""
+    paths = awards_search_paths(data_root, club_or_tournament)
+    if not paths:
+        return None
+    awarded = pl.scan_parquet(paths[0]).select("session_id").unique()
+    return (
+        session_days.with_columns(pl.col("session_id").cast(pl.Utf8))
+        .join(awarded, on="session_id", how="semi")
+        .select(pl.col("Date").max().cast(pl.Date))
+        .collect()
+        .item()
+    )
+
+
 def write_player_awards_sidecar(awards: pl.DataFrame, path: pathlib.Path) -> pathlib.Path:
+    """Sorted by player, in small row groups: a look-up reads only the groups that hold the players it asks for."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    awards.select(list(_AWARDS_SCHEMA)).write_parquet(path)
+    awards.select(list(_AWARDS_SCHEMA)).sort("player_id", maintain_order=True).write_parquet(path, row_group_size=50_000)
     return path
 
 

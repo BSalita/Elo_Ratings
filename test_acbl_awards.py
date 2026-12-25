@@ -2,18 +2,22 @@ from __future__ import annotations
 
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import polars as pl
+import pyarrow.parquet as pq
 
 from acbl_awards import (
     AWARD_COLORS,
     attach_award_totals,
     attach_session_awards,
+    awards_covered_until,
+    awards_from_club_event,
     awards_from_tournament_overalls,
     empty_awards,
     event_id_from_session_id,
+    extract_club_awards_from_parquet,
     load_player_awards,
     pair_award_totals,
     pivot_award_totals,
@@ -90,6 +94,7 @@ class AcblAwardTests(unittest.TestCase):
         )
         detail = pl.DataFrame(
             {
+                "Date": [datetime(2026, 3, 6), datetime(2026, 3, 7)],
                 "Session": ["NABC261-SILO-1", "NABC261-SILO-4"],
                 "Board": [1, 1],
             }
@@ -187,6 +192,76 @@ class AcblAwardTests(unittest.TestCase):
             summary.columns[-5:],
             ["Platinum", "Gold", "Red", "Black", "Results_URL"],
         )
+
+
+class ClubSessionNumberTests(unittest.TestCase):
+    """A club game's ACBL number (session 900) and the number of its results page (event 70) differ."""
+
+    def test_the_sidecar_has_both_numbers(self) -> None:
+        tables = {
+            "pigment": {"award_id": ["a1", "a2", "a3"], "amount": ["1.50", "0.40", "0.30"], "color": ["Black", "red", "Black"]},
+            "awards_score": {"id": ["a1", "a2"], "player_id": ["p1", "p1"]},
+            "awards": {"id": ["a3"], "player_id": ["p2"]},
+            "players": {"id": ["p1", "p2"], "id_number": ["1111111", "2222222"], "pair_summary_id": ["s1", "s1"]},
+            "pair_summaries": {"id": ["s1"], "section_id": ["c1"]},
+            "sections": {"id": ["c1"], "session_id": ["900"]},
+            "sessions": {"id": ["900"], "event_id": ["70"]},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, columns in tables.items():
+                pl.DataFrame(columns).write_parquet(Path(tmp) / f"{name}.parquet")
+            awards = extract_club_awards_from_parquet(Path(tmp)).sort("player_id", "mp_color")
+        self.assertEqual(awards.select("session_id", "event_id", "player_id", "mp_color", "mp_won").rows(), [
+            ("900", "70", "1111111", "Black", 1.5),
+            ("900", "70", "1111111", "Red", 0.4),
+            ("900", "70", "2222222", "Black", 0.3),
+        ])
+        # The service looks the points up by ACBL's number, as the rating file has it.
+        shown = attach_award_totals(pl.DataFrame({"Player_ID": ["1111111"]}), awards, rating_type="Players", session_ids=["900"])
+        self.assertEqual((shown["Black"][0], shown["Red"][0]), (1.5, 0.4))
+
+    def test_a_result_page_read_directly(self) -> None:
+        player = {"id_number": "1111111", "awards_score": [{"pigment": [{"color": "Black", "amount": "1.50"}]}]}
+        event = {"id": 70, "sessions": [{"id": 900, "sections": [{"pair_summaries": [{"players": [player]}]}]}]}
+        self.assertEqual([(row["session_id"], row["event_id"]) for row in awards_from_club_event(event)], [("900", "70")])
+
+
+class LastCoveredDayTests(unittest.TestCase):
+    def test_the_day_of_the_last_game_with_points(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_player_awards_sidecar(
+                pl.DataFrame([_award("901", "1", 0.5, color="Black"), _award("902", "2", 0.5, color="Black")]),
+                Path(tmp) / "acbl_club_player_awards.parquet")
+            days = pl.LazyFrame({"session_id": [901, 902, 903], "Date": [datetime(2026, 8, day) for day in (11, 12, 13)]})
+            self.assertEqual(awards_covered_until(Path(tmp), "club", days), date(2026, 8, 12))
+
+    def test_no_zero_for_points_that_are_only_missing(self) -> None:
+        leaderboard = pl.DataFrame({"Player_ID": ["1", "2"]})
+        awards = pl.DataFrame([_award("901", "1", 0.5, color="Black")])
+        whole = attach_award_totals(leaderboard, awards, rating_type="Players", complete=True)
+        self.assertEqual((whole["Black"].to_list(), whole["Gold"].to_list()), ([0.5, 0.0], [0.0, 0.0]))
+        partly = attach_award_totals(leaderboard, awards, rating_type="Players", complete=False)
+        self.assertEqual((partly["Black"].to_list(), partly["Gold"].to_list()), ([0.5, None], [0.0, None]))
+        nothing = attach_award_totals(leaderboard, awards, rating_type="Players", session_ids=["950"], complete=False)
+        self.assertEqual(nothing["Black"].to_list(), [None, None])
+
+    def test_sessions_after_that_day_are_empty(self) -> None:
+        detail = pl.DataFrame({"Date": [datetime(2026, 8, day) for day in (11, 12, 13)], "Session": [901, 902, 903]})
+        awards = pl.DataFrame([_award("901", "1", 0.5, color="Black")])
+        shown = attach_session_awards(detail, awards, player_id="1", covered_until=date(2026, 8, 12))
+        self.assertEqual((shown["Black"].to_list(), shown["Gold"].to_list()), ([0.5, 0.0, None], [0.0, 0.0, None]))
+        self.assertEqual(attach_session_awards(detail, empty_awards(), player_id="1")["Black"].to_list(), [None] * 3)
+
+
+class SidecarOrderTests(unittest.TestCase):
+    def test_sorted_by_player_in_small_groups(self) -> None:
+        awards = pl.DataFrame([_award("901", "3", 1.0), _award("901", "1", 1.0), _award("901", "2", 1.0)])
+        many = pl.concat([awards] * 40_000)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_player_awards_sidecar(many, Path(tmp) / "acbl_club_player_awards.parquet")
+            self.assertTrue(pl.read_parquet(path)["player_id"].is_sorted())
+            with pq.ParquetFile(path) as file:
+                self.assertEqual(file.num_row_groups, 3)
 
 
 if __name__ == "__main__":

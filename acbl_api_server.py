@@ -6,14 +6,21 @@ import os
 import pathlib
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import duckdb
 import polars as pl
 import psutil
 import pyarrow as pa
 
-from acbl_awards import attach_award_totals, attach_session_awards, load_awards_for_players, pair_member_ids
+from acbl_awards import (
+    attach_award_totals,
+    attach_session_awards,
+    awards_covered_until,
+    awards_search_paths,
+    load_awards_for_players,
+    pair_member_ids,
+)
 from clone_elo import (
     acbl_sessions_from_connection,
     compute_clone_ratings,
@@ -1781,6 +1788,30 @@ def _leaderboard_player_ids(result_df: pl.DataFrame, rating_type: str) -> list[s
     return result_df.get_column("Player_ID").cast(pl.Utf8).to_list()
 
 
+_AWARDS_COVERED_UNTIL: dict[tuple, date | None] = {}
+
+
+def _awards_covered_until(club_or_tournament: str) -> date | None:
+    """The last day whose games have masterpoints by color, worked out once for each pair of files."""
+    full_df = _load_full_frame(club_or_tournament)
+    awards = awards_search_paths(DATA_ROOT, club_or_tournament)
+    key = (_parquet_source_for(club_or_tournament), awards[0].stat().st_mtime_ns if awards else None)
+    if key not in _AWARDS_COVERED_UNTIL:
+        session_days = full_df.lazy().group_by("session_id").agg(pl.col("Date").max())
+        _AWARDS_COVERED_UNTIL[key] = awards_covered_until(DATA_ROOT, club_or_tournament, session_days)
+    return _AWARDS_COVERED_UNTIL[key]
+
+
+def _award_note(club_or_tournament: str) -> dict:
+    """For the answer: up to which day the four color columns are known, and whether that is every rated game."""
+    until = _awards_covered_until(club_or_tournament)
+    last_game = _FRAME_DATE_BOUNDS[_parquet_source_for(club_or_tournament)][1]
+    return {
+        "covered_until": until.isoformat() if until else None,
+        "complete": until is not None and until >= last_game.date(),
+    }
+
+
 def _attach_award_columns(
     result_df: pl.DataFrame,
     *,
@@ -1800,6 +1831,7 @@ def _attach_award_columns(
         awards,
         rating_type=rating_type,
         session_ids=session_ids,
+        complete=_award_note(club_or_tournament)["complete"],
     )
 
 
@@ -1823,6 +1855,7 @@ def _attach_detail_awards(
         awards,
         player_id=None if rating_type == "Pairs" else player_id,
         pair_ids=pair_ids if rating_type == "Pairs" else None,
+        covered_until=_awards_covered_until(club_or_tournament),
     )
 
 
@@ -2327,6 +2360,7 @@ def acbl_report(
                     "built_at": (shadow_ratings or {}).get("built_at"),
                 },
                 "pool": leaderboard_pool,
+                "masterpoint_colors": _award_note(club_or_tournament),
                 "perf": perf,
                 "server": _server_runtime_info(),
             }
@@ -2574,6 +2608,7 @@ def acbl_detail(
                 "started_at": started_at.isoformat(),
                 "ended_at": ended_at.isoformat(),
                 "elapsed_seconds": elapsed,
+                "masterpoint_colors": _award_note(club_or_tournament),
                 "perf": perf,
                 "results_url_status": link_status,
                 "server": _server_runtime_info(),

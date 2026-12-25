@@ -276,7 +276,7 @@ def _fetch_remote_sql(sql: str, ctx: dict) -> tuple[pl.DataFrame, str]:
         raise ValueError(response.json()["detail"])
     response.raise_for_status()
     payload = response.json()
-    return pl.DataFrame(payload.get("rows", [])), str(payload.get("generated_sql") or sql)
+    return pl.DataFrame(payload.get("rows", []), infer_schema_length=None), str(payload.get("generated_sql") or sql)
 
 
 def _fetch_remote_detail_table(
@@ -316,7 +316,8 @@ def _fetch_remote_detail_table(
     except requests.exceptions.RequestException as exc:
         raise RuntimeError(f"ACBL API detail request failed for {request_url}: {exc}") from exc
 
-    return pl.DataFrame(payload.get("rows", []))
+    # All rows decide a column's type: the newest boards may have no masterpoints yet (see masterpoint_colors).
+    return pl.DataFrame(payload.get("rows", []), infer_schema_length=None)
 
 
 def _vs_morty_fmt(d: dict | None, unit: str = "", digits: int = 1) -> str:
@@ -1331,6 +1332,16 @@ def _acbl_report_panel() -> None:
         "better; club only), with **Lead_Best_Pct** and **Leads_Scored**. "
         "Click any column header to re-sort."
     )
+
+    colors_note = remote_payload.get("masterpoint_colors") or {}
+    if colors_note.get("covered_until") and not colors_note["complete"]:
+        last_day = datetime.fromisoformat(colors_note["covered_until"])
+        st.caption(
+            "**Platinum**, **Gold**, **Red** and **Black** count the masterpoints of games up to "
+            f"{last_day:%B} {last_day.day}, {last_day.year}. The points of later {club_or_tournament.lower()} games "
+            "are not here yet: a player with only later games has empty cells, and so have these games in "
+            "the session history."
+        )
 
     # Explain the unified chess-anchored Elo scale + titles.
     st.caption(

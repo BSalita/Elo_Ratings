@@ -51,6 +51,7 @@ class DetailMemoryTests(unittest.TestCase):
         with patch.object(api, "_load_full_frame", lambda name: frame), \
                 patch.object(api, "load_elo_ratings_schema_map", lambda name: frame.schema), \
                 patch.object(api, "_attach_detail_awards", lambda detail, **kwargs: detail), \
+                patch.object(api, "_award_note", lambda name: {}), \
                 patch.object(api, "_filter_valid_percentages_acbl", spy):
             answer = api.acbl_detail(
                 club_or_tournament="club", elo_rating_type="Current Rating (End of Session)", date_from=who.pop("date_from", None),
