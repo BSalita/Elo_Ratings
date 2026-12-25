@@ -2198,11 +2198,12 @@ def _elo_builder() -> Dict[str, Any]:
     return {"lock": threading.Lock(), "process": None, "started": None}
 
 
-def _build_elo_beside_the_page(api_name: str, max_age_hours: float) -> bool:
+def _build_elo_beside_the_page(api_name: str, max_age_hours: float, *, start: bool = True) -> bool:
     """Run build_ffbridge_elo_parquets.py --if-stale as its own process, one at a time. True while it runs.
 
     Building in the page made the visitor wait about three minutes.
-    Until the new files are there the page shows the ratings it has.
+    Until the new files are there the page shows the ratings it has. ``start=False`` only asks whether it runs or
+    may start now.
     """
     builder = _elo_builder()
     with builder["lock"]:
@@ -2210,6 +2211,8 @@ def _build_elo_beside_the_page(api_name: str, max_age_hours: float) -> bool:
             return True
         if builder["started"] is not None and time.monotonic() - builder["started"] < _ELO_BUILDER_RETRY_SECONDS:
             return False
+        if not start:
+            return True
         script = pathlib.Path(__file__).resolve().with_name("build_ffbridge_elo_parquets.py")
         builder["process"] = subprocess.Popen(
             [sys.executable, str(script), "--api", api_name, "--if-stale", "--max-age-hours", f"{max_age_hours:g}"],
@@ -3398,6 +3401,7 @@ def _load_main_content(
         load_ffbridge_elo_dataset.clear()
     builder_note = ""
     unusable = _elo_files_unusable(api_key, fetch_iv)
+    rebuild = False
     if unusable:
         # Nothing to show yet: only this visitor has to wait for a build in the page.
         print(f"[ffbridge] rebuilding Elo dataset: {unusable}", flush=True)
@@ -3411,7 +3415,7 @@ def _load_main_content(
             api_key, fetch_iv, n_tournaments, all_tournaments, max_age_hours,
         )
         _load_debug_log(f"elo dataset path: rebuild={rebuild} reason={rebuild_reason or 'none'}")
-        if rebuild and _build_elo_beside_the_page(selected_api_name, max_age_hours):
+        if rebuild and _build_elo_beside_the_page(selected_api_name, max_age_hours, start=False):
             builder_note = "newer results are being added and will show at one of your next clicks"
         # Load the full dataset once per process (shared across all sessions and
         # persisted to parquet). Both scratch and handicap Elo columns are stored;
@@ -3525,6 +3529,9 @@ def _load_main_content(
     st.markdown(f"### Top {top_n} {lb_entity} (Min. {min_games} games)")
     render_rank_note(st)
     _ffbridge_leaderboard_panel(metric_m2, metric_m3, metric_m4)
+    # Last, when the tables are there: the first load of the quality figures and the builder both need several GB.
+    if rebuild:
+        _build_elo_beside_the_page(selected_api_name, max_age_hours)
 
     # PDF Export
     if generate_pdf:

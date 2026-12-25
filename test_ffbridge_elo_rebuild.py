@@ -91,11 +91,18 @@ class OpenScoresTests(unittest.TestCase):
 class BuildBesideThePageTests(unittest.TestCase):
     def test_a_visitor_sees_the_stored_ratings_while_newer_ones_are_built(self):
         class Reached(Exception):
-            """The page has come to the stored ratings."""
+            """The page has come to its end."""
 
-        builder = MagicMock(return_value=True)
+        steps: list[str] = []
+
+        def builder(_api_name: str, _hours: float, *, start: bool = True) -> bool:
+            steps.append("builder" if start else "is a builder free?")
+            return True
+
+        line = MagicMock()
+        dataset = {"results_df": pl.DataFrame(), "processing_stats": {}, "built_at": "2026-12-01T00:00:00+00:00"}
         filters = dict(
-            stats_placeholder=None, selected_api_name="FFBridge Lancelot API", api_module=lancelot,
+            stats_placeholder=line, selected_api_name="FFBridge Lancelot API", api_module=lancelot,
             selected_tournament_label="", simultaneous_type=None, club_filter="", name_filter="",
             player_number_filter="", date_range_choice="", date_from=None, date_to=None, rating_type="Players",
             top_n=10, min_games=10, prior_sessions=0, fetch_iv=True, generate_pdf=False,
@@ -106,21 +113,30 @@ class BuildBesideThePageTests(unittest.TestCase):
              patch.object(app, "_needs_elo_rebuild", return_value=(True, "cache stale (30.0h >= 20h)")), \
              patch.object(app, "_build_elo_beside_the_page", builder, create=True), \
              patch.object(app, "compute_and_persist_elo_dataset", side_effect=AssertionError("the visitor waits")), \
-             patch.object(app, "load_ffbridge_elo_dataset", side_effect=Reached):
+             patch.object(app, "load_ffbridge_elo_dataset", return_value=dataset), \
+             patch.object(app, "_persisted_built_at", return_value=dataset["built_at"]), \
+             patch.object(app, "_load_quality_sidecars", return_value=(None, None, {"status": "unavailable"})), \
+             patch.object(app, "_ffbridge_leaderboard_panel", side_effect=lambda *_: steps.append("tables")), \
+             patch.object(app, "render_app_footer", side_effect=Reached):
             with self.assertRaises(Reached):
                 app._load_main_content(**filters)
-        builder.assert_called_once_with("FFBridge Lancelot API", 20.0)
+        # The first load of the tables and the builder need several GB each: one after the other.
+        self.assertEqual(steps, ["is a builder free?", "tables", "builder"])
+        self.assertIn("newer results are being added", line.caption.call_args.args[0])
 
     def test_one_builder_at_a_time_and_a_pause_after_it(self):
         app._elo_builder.clear()
         self.addCleanup(app._elo_builder.clear)
         with patch.object(app.subprocess, "Popen") as popen:
             popen.return_value.poll.return_value = None
+            self.assertTrue(app._build_elo_beside_the_page("FFBridge Lancelot API", 20.0, start=False))
+            self.assertEqual(popen.call_count, 0)
             self.assertTrue(app._build_elo_beside_the_page("FFBridge Lancelot API", 20.0))
             self.assertTrue(app._build_elo_beside_the_page("FFBridge Lancelot API", 20.0))
             self.assertEqual(popen.call_count, 1)
             self.assertIn("--if-stale", popen.call_args.args[0])
             popen.return_value.poll.return_value = 0
+            self.assertFalse(app._build_elo_beside_the_page("FFBridge Lancelot API", 20.0, start=False))
             self.assertFalse(app._build_elo_beside_the_page("FFBridge Lancelot API", 20.0))
             app._elo_builder()["started"] -= app._ELO_BUILDER_RETRY_SECONDS
             self.assertTrue(app._build_elo_beside_the_page("FFBridge Lancelot API", 20.0))
