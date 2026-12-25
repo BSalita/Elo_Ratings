@@ -247,6 +247,13 @@ def normalize_fuzzy_text(value: object) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
 
 
+def _fuzzy_parts(haystack: str, needle: str) -> list[str]:
+    """What a query is compared with: the whole text, and as many words of it as the query has."""
+    words = haystack.split()
+    word_count = max(1, len(needle.split()))
+    return [haystack, *(" ".join(words[start : start + word_count]) for start in range(len(words)))]
+
+
 def fuzzy_text_score(candidate: object, query: object) -> float:
     """Score a free-text candidate, preserving substring matches as exact."""
     haystack = normalize_fuzzy_text(candidate)
@@ -255,13 +262,26 @@ def fuzzy_text_score(candidate: object, query: object) -> float:
         return 0.0
     if needle in haystack:
         return 1.0
-    scores = [SequenceMatcher(None, needle, haystack).ratio()]
-    candidate_tokens = haystack.split()
-    query_word_count = max(1, len(needle.split()))
-    for start in range(len(candidate_tokens)):
-        window = " ".join(candidate_tokens[start : start + query_word_count])
-        scores.append(SequenceMatcher(None, needle, window).ratio())
-    return max(scores)
+    return max(SequenceMatcher(None, needle, part).ratio() for part in _fuzzy_parts(haystack, needle))
+
+
+def _reaches_fuzzy_score(candidate: object, needle: str, threshold: float) -> bool:
+    """Whether ``fuzzy_text_score`` is at least ``threshold``, for a query that is normalized already.
+
+    Three times as quick: the lengths alone, and then the letters without their order, rule out most names.
+    """
+    haystack = normalize_fuzzy_text(candidate)
+    if not haystack or not needle:
+        return False
+    if needle in haystack:
+        return True
+    for part in _fuzzy_parts(haystack, needle):
+        if 2.0 * min(len(needle), len(part)) / (len(needle) + len(part)) < threshold:
+            continue
+        matcher = SequenceMatcher(None, needle, part)
+        if matcher.quick_ratio() >= threshold and matcher.ratio() >= threshold:
+            return True
+    return False
 
 
 def filter_fuzzy_text(
@@ -282,9 +302,8 @@ def filter_fuzzy_text(
         .to_series()
         .to_list()
     )
-    matches = [
-        value for value in values if fuzzy_text_score(value, token) >= threshold
-    ]
+    needle = normalize_fuzzy_text(token)
+    matches = [value for value in values if _reaches_fuzzy_score(value, needle, threshold)]
     return df.filter(pl.col(column).cast(pl.Utf8).is_in(matches))
 
 

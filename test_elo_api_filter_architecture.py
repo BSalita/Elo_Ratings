@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import random
 import unittest
+from difflib import SequenceMatcher
 from unittest.mock import Mock, patch
 
 import polars as pl
 
+import elo_filter_common
 import ffbridge_api_server
 import ffbridge_report_service as reports
 from ffbridge_report_service import (
@@ -151,6 +154,30 @@ class SharedFilterTests(unittest.TestCase):
         brami = next(row for row in kept if row["player1_id"] in {"180844", "220380"})
         self.assertEqual(brami["National_Scratch_Rank"], 54)
         self.assertEqual(brami["team_id"], "14883842")
+
+    def test_a_name_search_finds_the_same_names_without_comparing_every_letter(self) -> None:
+        chance = random.Random(5)
+        syllables = ("an", "ber", "chris", "da", "el", "han", "jo", "lee", "mar", "ne", "son", "to", "vi", "é", "O'")
+        names = [" ".join("".join(chance.choices(syllables, k=chance.randint(1, 4))) for _ in range(chance.randint(1, 5)))
+                 for _ in range(1500)]
+        people = pl.DataFrame({"Player_Name": names}).unique()
+        compared = []
+
+        def counted(*args):
+            compared.append(args)
+            return SequenceMatcher(*args)
+
+        for query in ("jo", "johan", "marson dane", "O'elberson", "chrishan vito lee", "xyz", "é", " "):
+            scores = {name: elo_filter_common.fuzzy_text_score(name, query) for name in people["Player_Name"]}
+            for threshold in (0.72, 0.5, 2 / 3, 0.8, 1.0):  # 2 / 3 and 0.8 are reached exactly by some names
+                with self.subTest(query=query, threshold=threshold), patch.object(elo_filter_common, "SequenceMatcher", counted):
+                    found = elo_filter_common.filter_fuzzy_text(people, column="Player_Name", query=query, threshold=threshold)
+                self.assertEqual(set(found["Player_Name"]), {name for name, score in scores.items() if score >= threshold or query == " "})
+        compared.clear()
+        with patch.object(elo_filter_common, "SequenceMatcher", counted):
+            elo_filter_common.filter_fuzzy_text(people, column="Player_Name", query="xyz")
+        whole_names_and_words = sum(1 + len(elo_filter_common.normalize_fuzzy_text(name).split()) for name in people["Player_Name"])
+        self.assertLess(len(compared), whole_names_and_words / 2)
 
     def test_ffbridge_tournament_and_club_filters_are_fuzzy(self) -> None:
         source = pl.DataFrame(
