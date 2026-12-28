@@ -627,8 +627,33 @@ def augment_boards(rows: pl.DataFrame) -> pl.DataFrame:
 # Elo
 # ---------------------------------------------------------------------------
 
+def board_left_pct(boards: pl.DataFrame) -> pl.DataFrame:
+    """tournament_id, Player_ID, Board_Left_Pct of every event an entrant did not finish: the lowest percentage any
+    table had on the first board without a result. Null when no other table's result can be compared there."""
+    entry = ["tournament_id", "Player_ID"]
+    short = boards.group_by(entry).agg(
+        pl.len().alias("_played"), pl.col("Boards_In_Event").first()).filter(pl.col("_played") < pl.col("Boards_In_Event"))
+    worst = boards.group_by("tournament_id", "Board").agg(pl.col("Pct_NS").min().alias("Board_Left_Pct"))
+    return (
+        short.select(entry).join(worst, on="tournament_id")
+        .join(boards.select(*entry, "Board"), on=[*entry, "Board"], how="anti")
+        .sort(*entry, "Board").unique(entry, keep="first", maintain_order=True).drop("Board")
+    )
+
+
+def _with_board_left(pct: Optional[float], played: Optional[int], left_pct: Optional[float]) -> Tuple[Optional[float], int]:
+    """(percentage, boards) of an event with the board left counted as one more board, at left_pct."""
+    played = played or 0
+    if left_pct is None:
+        return pct, played
+    if pct is None:  # no finished board to rate: only the one that was left
+        return left_pct, 1
+    return (pct * played + left_pct) / (played + 1), played + 1
+
+
 def session_table(boards: pl.DataFrame) -> pl.DataFrame:
-    """One row per entrant per event: boards played, score against the field, ranks."""
+    """One row per entrant per event: boards played, score against the field, ranks. Boards, Pct, IMP and Score
+    count the finished boards; Board_Left_Pct is set where the entrant did not finish the event (board_left_pct)."""
     sessions = boards.group_by("tournament_id", "Player_ID", maintain_order=True).agg(
         pl.col("Event").first(), pl.col("Event_Type").first(), pl.col("Scoring").first(),
         pl.col("Event_Time").first(), pl.col("Date").first(),
@@ -645,7 +670,8 @@ def session_table(boards: pl.DataFrame) -> pl.DataFrame:
         pl.len().over(event).cast(pl.Int32).alias("Field_Size"),
         pl.col("Pct").rank(method="min", descending=True).over(event).cast(pl.Int32).alias("Pct_Rank"),
         pl.col("IMP").rank(method="min", descending=True).over(event).cast(pl.Int32).alias("IMP_Rank"),
-    ).sort("Event_Time", "tournament_id", "Pct_Rank", "Player_ID")
+    ).join(board_left_pct(boards), on=["tournament_id", "Player_ID"], how="left", validate="1:1").sort(
+        "Event_Time", "tournament_id", "Pct_Rank", "Player_ID")
 
 
 # Rating step: K falls with the entrant's rated events so far (src/brill-elo-study/PLAN.md, "Kdecay"; the user
@@ -664,7 +690,7 @@ def _k(k_factor: Optional[float]) -> Callable[[int], float]:
     return k_for if k_factor is None else (lambda _n: k_factor)
 
 
-def rate_sessions(sessions: pl.DataFrame, k_factor: Optional[float] = None) -> pl.DataFrame:
+def rate_sessions(sessions: pl.DataFrame, k_factor: Optional[float] = None, board_left_lost: bool = False) -> pl.DataFrame:
     """Replay Elo over the events in time order.
 
     Each event moves a rating by K x (share of the boards played) x (score -
@@ -672,6 +698,12 @@ def rate_sessions(sessions: pl.DataFrame, k_factor: Optional[float] = None) -> p
     expectation is the standard Elo curve of their rating against the mean
     rating of the other entrants. K is k_for(the entrant's rated events so
     far) unless k_factor fixes it.
+
+    With board_left_lost, an event an entrant did not finish counts one board
+    more: the first board without a result, at the worst result any table had
+    on it (Board_Left_Pct). The later boards count in neither way, so they
+    leave the rating where it was. Without it only the finished boards count,
+    and leaving a bad board costs nothing.
     """
     k = _k(k_factor)
     ratings: Dict[str, float] = {}
@@ -682,7 +714,11 @@ def rate_sessions(sessions: pl.DataFrame, k_factor: Optional[float] = None) -> p
     for event in sessions.partition_by("tournament_id", maintain_order=True):
         ids = event["Player_ID"].to_list()
         pcts = event["Pct"].to_list()
-        weights = (event["Boards"] / event["Boards_In_Event"]).to_list()
+        played = event["Boards"].to_list()
+        if board_left_lost:
+            counted = [_with_board_left(p, n, left) for p, n, left in zip(pcts, played, event["Board_Left_Pct"].to_list())]
+            pcts, played = [c[0] for c in counted], [c[1] for c in counted]
+        weights = [n / size for n, size in zip(played, event["Boards_In_Event"].to_list())]
         start = [ratings.get(player, DEFAULT_ELO) for player in ids]
         total = sum(start)
         for player, pct, weight, rating in zip(ids, pcts, weights, start):
@@ -704,7 +740,8 @@ def rate_sessions(sessions: pl.DataFrame, k_factor: Optional[float] = None) -> p
     ).with_columns((pl.col("Elo_After") - pl.col("Elo_Before")).alias("Elo_Delta"))
 
 
-def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor: Optional[float] = None) -> pl.DataFrame:
+def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor: Optional[float] = None,
+                         board_left_lost: bool = False) -> pl.DataFrame:
     """sessions with each entrant who made an off-system call (Is_OffSys, the "psych bids") re-rated without
     those boards; everyone else's rows are returned unchanged.
 
@@ -712,7 +749,8 @@ def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor:
     event as played, so a percentage always belongs to the rank beside it. The re-rated entrant keeps the field it
     met in each event (Field_Elo of the replay over all boards), so the other entrants' ratings, robots included, do
     not move. An event whose boards were all flagged leaves the entrant's rating where it was; before the first
-    rated event there is none (null), and the leaderboard leaves such an entrant out.
+    rated event there is none (null), and the leaderboard leaves such an entrant out. With board_left_lost, the board
+    an entrant left counts here as in rate_sessions.
     """
     flagged = boards.filter(pl.col("Is_OffSys"))["Player_ID"].unique()
     if flagged.is_empty():
@@ -734,8 +772,10 @@ def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor:
     games: Dict[str, int] = {}
     before: List[Optional[float]] = []
     after: List[Optional[float]] = []
-    for player, pct, played, in_event, field in redo.select(
-            "Player_ID", "_rated_pct", "_rated_boards", "Boards_In_Event", "Field_Elo").iter_rows():
+    for player, pct, played, in_event, field, left_pct in redo.select(
+            "Player_ID", "_rated_pct", "_rated_boards", "Boards_In_Event", "Field_Elo", "Board_Left_Pct").iter_rows():
+        if board_left_lost:
+            pct, played = _with_board_left(pct, played, left_pct)
         rating = ratings.get(player, DEFAULT_ELO if played else None)
         before.append(rating)
         if pct is not None and field is not None:
@@ -963,7 +1003,7 @@ def acbl_equivalent(table: pl.DataFrame, sessions: pl.DataFrame) -> pl.DataFrame
 
 LEADERBOARD_COLUMNS = (
     "Elo_Rank", "Player_Name", "Type", "Elo", "Title", "ACBL_Elo_Est", "ACBL_Elo_Lo", "ACBL_Elo_Hi",
-    "Games", "Boards", "Avg_Pct", "Avg_IMP", "Wins",
+    "Games", "Events_Left", "Boards", "Avg_Pct", "Avg_IMP", "Wins",
     "Declarer_Rank", "Declarer_vs_Field", "Declarer_vs_Field_HW", "DD_Tricks_Diff_Avg", "DD_Tricks_Declared", "Declarer_Pct",
     "Defender_Rank", "Defense_vs_Field", "Defense_vs_Field_HW", "Defense_Tricks_Diff_Avg", "Boards_Defended", "Defender_Pct",
     "Leader_Rank", "Lead_Cost_vs_Field", "Lead_Cost_vs_Field_HW", "Lead_Cost_Avg", "Lead_Best_Pct", "Leads_Scored",
@@ -978,6 +1018,8 @@ METRIC_DEFINITIONS = {
            "event in the date range, on a fixed chess-style scale: 1500 and 400 are the mean and "
            "standard deviation of the all-event ratings of the players with 10 or more events.",
     "Avg_Pct": "Mean board matchpoint percentage against the other tables, IMP events included.",
+    "Events_Left": "Events, of those in Games, that the entrant did not finish. Events left before the first finished "
+                   "board are not in this data.",
     "ACBL_Elo_Est": "Estimated ACBL player Elo: the same result as the ACBL Elo page's list of club players would "
                     "show it, anchored on Morty AI, a robot also measured against ACBL players (about "
                     f"{acbl_shown(ACBL_ANCHOR_ELO):.0f} there). ACBL_Elo_Lo / ACBL_Elo_Hi are the 95% range of that "
@@ -1078,6 +1120,7 @@ def rated_selection(
     exclude_psych: bool = False,
     shadow_boards: Optional[pl.DataFrame] = None,
     shadows: Sequence[str] = (),
+    board_left_lost: bool = False,
 ) -> Tuple[pl.DataFrame, pl.DataFrame]:
     """(boards, sessions) of one event series and scoring, with Elo replayed
     over those events alone.
@@ -1087,7 +1130,9 @@ def rated_selection(
     rating as it stood after the player's last selected event. With
     exclude_psych, entrants with off-system calls are re-rated without those
     boards (exclude_psych_boards); the boards returned are all of them, so the
-    skill columns still count every board.
+    skill columns still count every board. With board_left_lost, the board an
+    entrant left counts in the ratings as the worst result any table had on it
+    (rate_sessions); the other columns count the finished boards.
 
     shadows (Player_IDs of shadow_boards, brill_shadows.py) adds those replayed robots: scored against the real
     field, rated against the real entrants' all-board ratings, as-if ranks. The real rows are the same with or
@@ -1095,7 +1140,7 @@ def rated_selection(
     row its percentage and ranks count every board.
     """
     selected = filter_frame(boards, event_type_choice, scoring)
-    sessions = rate_sessions(session_table(selected))
+    sessions = rate_sessions(session_table(selected), board_left_lost=board_left_lost)
     picked = pl.DataFrame()
     if shadows and shadow_boards is not None and not shadow_boards.is_empty():
         picked = filter_frame(shadow_boards.filter(pl.col("Player_ID").is_in(list(shadows))), event_type_choice, scoring)
@@ -1104,7 +1149,7 @@ def rated_selection(
         if exclude_psych:
             shadow_sessions = exclude_psych_boards(picked, shadow_sessions)
     if exclude_psych:
-        sessions = exclude_psych_boards(selected, sessions)
+        sessions = exclude_psych_boards(selected, sessions, board_left_lost=board_left_lost)
     if picked.is_empty():
         return selected, sessions
     return (pl.concat([selected, picked], how="diagonal_relaxed"),
@@ -1221,6 +1266,7 @@ def leaderboard(
         pl.col("Player_Name").last(),
         pl.col("Player_Type").last().alias("Type"),
         pl.len().cast(pl.Int32).alias("Games"),
+        (pl.col("Boards") < pl.col("Boards_In_Event")).sum().cast(pl.Int32).alias("Events_Left"),
         pl.col("Boards").sum().cast(pl.Int32),
         (pl.col("Site_Rank") == 1).sum().cast(pl.Int32).alias("Wins"),
         pl.col("Date").last().alias("Last_Played"),
@@ -1345,7 +1391,7 @@ def player_sessions(sessions: pl.DataFrame, player_id: str) -> pl.DataFrame:
         sessions.filter(pl.col("Player_ID") == player_id)
         .sort("Event_Time", "tournament_id", descending=True)
         .select(
-            "Date", "Event", "Scoring", "Boards",
+            "Date", "Event", "Scoring", "Boards", "Boards_In_Event",
             pl.col("Pct").round(2), pl.col("IMP").round(2),
             "Site_Rank", "Pct_Rank", "Field_Size",
             pl.col("Field_Elo").round(1),

@@ -289,6 +289,59 @@ class LeaderboardTests(unittest.TestCase):
         none = self.boards.with_columns(pl.lit(False).alias("Is_OffSys"))
         self.assertTrue(elo_brill.rated_selection(none)[1].equals(elo_brill.rated_selection(none, exclude_psych=True)[1]))
 
+    def _left_event(self) -> pl.DataFrame:
+        """Three boards; ann finished only board 1, bob and the robot all of them."""
+        boards = _board_rows({"H:ann": [400, 400, 400], "H:bob": [100, -50, 200], "R:bot": [-100, 150, -100]},
+                             types={"R:bot": elo_brill.ROBOT})
+        kept = boards.filter((pl.col("Player_ID") != "H:ann") | (pl.col("Board") == 1)).drop("Pct_NS", "IMP_NS")
+        return elo_brill.add_field_scores(kept)
+
+    def test_board_left_is_the_first_without_a_result_at_its_worst_score(self) -> None:
+        boards = self._left_event()
+        left = elo_brill.board_left_pct(boards).to_dicts()
+        self.assertEqual(left, [{"tournament_id": "t1", "Player_ID": "H:ann", "Board_Left_Pct": 0.0}])
+        # three tables tied for the worst result: the tie's percentage, not zero
+        tied = pl.concat([_board_rows({"H:x": [100, 100], "H:y": [100, 100], "H:z": [100, 100]})])
+        tied = tied.filter((pl.col("Player_ID") != "H:z") | (pl.col("Board") == 1))
+        self.assertEqual(elo_brill.board_left_pct(tied)["Board_Left_Pct"].to_list(), [50.0])
+        self.assertTrue(elo_brill.board_left_pct(self.boards).is_empty())          # everybody finished
+
+    def test_board_left_counts_as_one_more_board_and_the_later_ones_do_not(self) -> None:
+        boards = self._left_event()
+        _, plain = elo_brill.rated_selection(boards)
+        _, lost = elo_brill.rated_selection(boards, board_left_lost=True)
+        ann, others = pl.col("Player_ID") == "H:ann", pl.col("Player_ID") != "H:ann"
+        a, b = plain.filter(ann).row(0, named=True), lost.filter(ann).row(0, named=True)
+        # 100% on one board of three; with the board left 50% over two boards of three
+        self.assertAlmostEqual(a["Elo_After"], elo_brill.calculate_elo_from_percentage(
+            a["Elo_Before"], 100.0, a["Field_Elo"], k_factor=elo_brill.k_for(0) * 1 / 3))
+        self.assertAlmostEqual(b["Elo_After"], elo_brill.calculate_elo_from_percentage(
+            b["Elo_Before"], 50.0, b["Field_Elo"], k_factor=elo_brill.k_for(0) * 2 / 3))
+        # only the rating changes: boards, percentage and ranks stay those of the finished boards
+        ratings = ("Elo_Before", "Elo_After", "Elo_Delta", "Field_Elo")
+        self.assertTrue(plain.drop(ratings).equals(lost.drop(ratings)))
+        self.assertTrue(plain.filter(others).equals(lost.filter(others)))          # one event: the others don't move
+        table = elo_brill.leaderboard(boards, lost, self.scale, min_games=1)
+        self.assertEqual({r["Player_Name"]: r["Events_Left"] for r in table.to_dicts()}, {"ann": 1, "bob": 0, "bot": 0})
+        history = elo_brill.player_sessions(lost, "H:ann").row(0, named=True)
+        self.assertEqual((history["Boards"], history["Boards_In_Event"], history["Pct"]), (1, 3, 100.0))
+
+    def test_board_left_counts_without_the_psych_boards_too(self) -> None:
+        # ann's only finished board is a flagged 1NT: without it only the board she left is rated.
+        boards = self._left_event().with_columns((pl.col("Player_ID") == "H:ann").alias("Is_OffSys"))
+        ann = pl.col("Player_ID") == "H:ann"
+        _, off = elo_brill.rated_selection(boards, exclude_psych=True)
+        self.assertIsNone(off.filter(ann)["Elo_After"][0])
+        _, on = elo_brill.rated_selection(boards, exclude_psych=True, board_left_lost=True)
+        row = on.filter(ann).row(0, named=True)
+        self.assertAlmostEqual(row["Elo_After"], elo_brill.calculate_elo_from_percentage(
+            DEFAULT_ELO, 0.0, row["Field_Elo"], k_factor=elo_brill.k_for(0) * 1 / 3))
+
+    def test_board_left_changes_nothing_when_everybody_finished(self) -> None:
+        for psych in (False, True):
+            plain = elo_brill.rated_selection(self.boards, exclude_psych=psych)[1]
+            self.assertTrue(plain.equals(elo_brill.rated_selection(self.boards, exclude_psych=psych, board_left_lost=True)[1]))
+
     def test_min_games_drops_players_before_ranking(self) -> None:
         self.assertTrue(elo_brill.leaderboard(self.boards, self.sessions, self.scale, min_games=2).is_empty())
 

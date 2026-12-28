@@ -79,7 +79,7 @@ RANKING_TITLES = {
     "Off-system calls": "Off-System Calls (most frequent first)",
 }
 RANKING_NOTES = {
-    "Elo": ("Elo", "ACBL_Elo_Est", "Avg_Pct", "Avg_IMP", "Wins"),
+    "Elo": ("Elo", "ACBL_Elo_Est", "Events_Left", "Avg_Pct", "Avg_IMP", "Wins"),
     "Declarer": ("Declarer_vs_Field", "Declarer_vs_Field_HW", "DD_Tricks_Diff_Avg", "Declarer_Pct"),
     "Defender": ("Defense_vs_Field", "Defense_vs_Field_HW", "Defense_Tricks_Diff_Avg", "Defender_Pct"),
     "Bidding": ("Bid_IMP_Avg", "Bid_IMP_HW", "Bid_Pct", "Field_Contract_Rate_Pct"),
@@ -100,6 +100,7 @@ BRILL_URL_PARAMS = {
     "date_range": {"session_key": "brill_date_range", "parser": str, "valid_values": elo_brill.DATE_RANGE_OPTIONS, "default": "All time"},
     "min_games": {"session_key": "brill_min_games", "parser": coerce_int(1, 100), "default": DEFAULT_MIN_GAMES},
     "exclude_psych": {"session_key": "brill_exclude_psych", "parser": coerce_bool, "default": True},
+    "board_left_lost": {"session_key": "brill_board_left_lost", "parser": coerce_bool, "default": True},
     # Replay robots shown beside the entrants: comma-separated short names (MortyAI,MortyAINovel); none by default.
     "replays": {"session_key": "brill_replays", "parser": str, "default": ""},
 }
@@ -223,13 +224,15 @@ def _load_dataset(version: str) -> Dict[str, Any]:
 
 
 @st.cache_resource(show_spinner=False, max_entries=48)
-def _rated_selection(version: str, event_choice: str, scoring: str, exclude_psych: bool,
+def _rated_selection(version: str, event_choice: str, scoring: str, exclude_psych: bool, board_left_lost: bool,
                      shadows: tuple[str, ...] = ()) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Boards and sessions of one event series and scoring, Elo replayed over them alone (psych boards left out
-    of the ratings when exclude_psych), with the chosen replay robots beside the entrants."""
+    of the ratings when exclude_psych, the board an entrant left counted as lost when board_left_lost), with the
+    chosen replay robots beside the entrants."""
     dataset = _load_dataset(version)
     return elo_brill.rated_selection(dataset["boards"], event_choice, scoring, exclude_psych,
-                                     shadow_boards=dataset["shadow_boards"], shadows=shadows)
+                                     shadow_boards=dataset["shadow_boards"], shadows=shadows,
+                                     board_left_lost=board_left_lost)
 
 
 def _refresh_dataset() -> Optional[str]:
@@ -530,6 +533,14 @@ def _sidebar(event_types: List[str], robots: List[tuple[str, str, str]]) -> Dict
                  "card the Brill robots play (the off-system calls: for example a 1NT opening with 13 HCP or a "
                  f"strong 2C on a weak hand). Only that entrant's own rating changes. [FAQ]({FAQ_LINK})",
         )
+        if "brill_board_left_lost" not in st.session_state:
+            st.session_state.brill_board_left_lost = True
+        board_left_lost = st.checkbox(
+            "Board left counts as lost", key="brill_board_left_lost",
+            help="In an event the entrant did not finish, the first board without a result counts in the Elo rating "
+                 "as the worst result any table had on it. Later boards don't count. Unticked, only the finished "
+                 f"boards count. [FAQ]({FAQ_LINK})",
+        )
         shadows = _replay_robot_list(robots)
         generate_pdf = st.button("Export Report to PDF File", width="stretch")
         st.caption("PDF uses the leaderboard's last column sort.")
@@ -548,6 +559,7 @@ def _sidebar(event_types: List[str], robots: List[tuple[str, str, str]]) -> Dict
         "ranking": ranking, "player_type": player_type, "event_choice": event_choice, "scoring": scoring,
         "name_filter": name_filter, "date_range": date_range, "min_games": int(min_games),
         "exclude_psych": bool(exclude_psych),
+        "board_left_lost": bool(board_left_lost),
         "shadows": shadows,
         "generate_pdf": generate_pdf,
     }
@@ -610,7 +622,7 @@ def main() -> None:
     # The series and scoring filters replay Elo over their own events; the date
     # range then keeps the events in the window, so Elo is as of its last event.
     boards, sessions = _rated_selection(version, choices["event_choice"], choices["scoring"],
-                                        choices["exclude_psych"], choices["shadows"])
+                                        choices["exclude_psych"], choices["board_left_lost"], choices["shadows"])
     boards = elo_brill.filter_frame(boards, date_from=date_from)
     sessions = elo_brill.filter_frame(sessions, date_from=date_from)
     table = elo_brill.leaderboard(boards, sessions, dataset["scale"], min_games=choices["min_games"])
@@ -659,6 +671,14 @@ def main() -> None:
             "outside the GIB 2/1 card) are left out of their own Elo; everyone else's rating is unchanged. The "
             "other columns still count every board. Untick **Exclude psych bids** to rate every board."
         )
+    left = sessions.filter((pl.col("Boards") < pl.col("Boards_In_Event")) & ~brill_shadows.shadow_flag())
+    if choices["board_left_lost"] and left.height:
+        st.caption(
+            f"**Board left counts as lost:** {left['Player_ID'].n_unique()} entrants did not finish {left.height} of "
+            "their events. There the first board without a result counts in their Elo as the worst result any table "
+            "had on it, and the later boards don't count. People also stop for lack of time; Brill keeps no reason. "
+            "The other columns count the finished boards. Untick **Board left counts as lost** to rate only those."
+        )
     if ranking != "Elo":
         st.caption(
             "Every skill ranking compares each board with the **other tables on the same board**, so a player "
@@ -682,7 +702,7 @@ def main() -> None:
             grid_key = "brill_lb_" + "_".join(_aggrid_key_part(str(part)) for part in (
                 ranking, choices["player_type"], choices["event_choice"], choices["scoring"],
                 choices["date_range"], choices["min_games"], choices["name_filter"], choices["exclude_psych"],
-                "-".join(choices["shadows"]), version,
+                choices["board_left_lost"], "-".join(choices["shadows"]), version,
             ))
             row = _selected_row(_leaderboard_grid(shown, grid_key, rank_column))
             if row is not None:

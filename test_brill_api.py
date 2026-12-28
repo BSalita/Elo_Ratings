@@ -122,6 +122,34 @@ class BrillApiTests(unittest.TestCase):
         self.assertEqual({name: row["Boards"] for name, row in plain.items()},
                          {name: row["Boards"] for name, row in clean_rows.items()})
 
+    def test_the_board_left_counts_as_lost_unless_told_otherwise(self) -> None:
+        """bob stopped after the first board of the second event."""
+        boards = self.data["boards"].filter(
+            (pl.col("Player_ID") != "H:bob") | (pl.col("tournament_id") != "t2") | (pl.col("Board") == 1))
+        left = {**self.data, "boards": boards, "sessions": elo_brill.rate_sessions(elo_brill.session_table(boards))}
+        with mock.patch.object(brill_api, "_built_at", lambda: "left"), mock.patch.object(brill_api, "_load", lambda: left):
+            lost = self.get("/brill/leaderboard", min_games=1)
+            plain = self.get("/brill/leaderboard", min_games=1, board_left_lost="false")
+            self.assertEqual((lost["filters"]["board_left_lost"], plain["filters"]["board_left_lost"]), (True, False))
+            self.assertEqual((lost["board_left_counted"], plain["board_left_counted"]), ({"events": 1, "entrants": 1}, None))
+            a, b = ({row["Player_Name"]: row for row in answer["rows"]} for answer in (lost, plain))
+            self.assertEqual({name: row["Events_Left"] for name, row in a.items()}, {"ann": 0, "bob": 1, "bot": 0})
+            self.assertLess(a["bob"]["Elo_Raw"], b["bob"]["Elo_Raw"])
+            self.assertEqual(a["bob"]["Boards"], b["bob"]["Boards"])
+            self.assertIn("Events_Left", lost["definitions"])
+            for flag, answer in ((True, lost), (False, plain)):                    # both as the page computes them
+                rated = elo_brill.rated_selection(boards, exclude_psych=True, board_left_lost=flag)
+                expected = elo_brill.leaderboard(*rated, self.data["scale"], min_games=1)
+                self.assertEqual([row["Elo"] for row in answer["rows"]], expected["Elo"].to_list())
+            for path, what in (("/brill/player", {"player": "bob"}), ("/brill/event", {"tournament": "t2"})):
+                self.assertNotEqual(self.get(path, **what), self.get(path, board_left_lost="false", **what))
+            history = self.get("/brill/player", player="bob")["history"]
+            self.assertEqual([(row["Boards"], row["Boards_In_Event"]) for row in history], [(3, 3), (1, 3), (3, 3)])
+            sql = "SELECT Elo_Raw FROM leaderboard WHERE Player_Name = 'bob'"
+            self.assertEqual([self.post(sql, min_games=1, **flag)["rows"][0]["Elo_Raw"] for flag in ({}, {"board_left_lost": "false"})],
+                             [a["bob"]["Elo_Raw"], b["bob"]["Elo_Raw"]])
+            self.assertNotIn("board_left_lost", self.get("/brill/offsys-boards")["filters"])   # nothing is rated there
+
     def test_exclude_psych_shows_the_event_as_played(self) -> None:
         def standings(exclude: str) -> list:
             answer = self.get("/brill/event", tournament="t1", exclude_psych=exclude)

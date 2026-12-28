@@ -117,7 +117,8 @@ _BRILL: List[Section] = [
          "They measure different things. The leaderboard ranks by **average result per board**, with "
          "IMP and matchpoint events in separate tables. This app ranks by **Elo**, pooled across both. "
          "Event counts can also differ a little: this app counts entries that did not finish an event, "
-         "and the EBU Sunday event of 2026-08-15."),
+         "and the EBU Sunday event of 2026-08-15. An event that was not finished also counts differently: see "
+         "the question about leaving an event."),
         ("skill-rankings", "What do the Declarer, Defender, Bidding, Opening Lead and Par rankings measure?",
          "Each compares a player's results with double dummy (perfect play with all hands seen): "
          "tricks taken as declarer, tricks held as defender, the contract reached against the other "
@@ -167,6 +168,17 @@ _BRILL: List[Section] = [
          "The standings and the history of an event show it as it was played, with every board. "
          "The other columns (Avg_Pct, the skill rankings, the off-system figures) also count every "
          "board. Untick it to rate every board as played."),
+        ("board-left", "What happens to my rating if I leave an event before the last board?",
+         "Your finished boards count as always. The first board without a result counts as the worst result any "
+         "table had on it, and the boards after it don't count at all. This is the choice **Board left counts as "
+         "lost**, ticked by default. Without it, leaving a bad board would cost nothing, and a player who always "
+         "did so would be rated far above their play.\n\n"
+         "It says nothing about why someone left: people also stop for lack of time, and Brill keeps no reason. "
+         "An event left before the first finished board does not count here. The column **Events_Left** shows how "
+         "many of your events were not finished. Everybody's rating can move a little with this choice, because "
+         "each event is compared with the ratings of the other entrants. The leaderboard at brill.7nt.info uses "
+         "the same rule for the board left and counts the later boards as average. Untick it to rate only the "
+         "finished boards."),
     ]),
     ("Data", [
         ("source", "Where does the data come from, and how often is it updated?",
