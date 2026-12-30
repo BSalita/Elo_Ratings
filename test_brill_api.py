@@ -109,6 +109,8 @@ class BrillApiTests(unittest.TestCase):
         self.assertEqual([row["Elo"] for row in answer["rows"]], expected["Elo"].to_list())
         self.assertEqual(answer["players_ranked"], 3)
         self.assertIsNone(answer["psych_excluded"])
+        self.assertEqual([row["Elo_HW"] for row in answer["rows"]], expected["Elo_HW"].to_list())
+        self.assertIn("Elo_HW", answer["definitions"])
         self.assertIn("ACBL_Elo_Est", answer["rows"][0])
         self.assertNotIn("Declarer_vs_Field", answer["rows"][0])        # only the ranking's columns by default
 

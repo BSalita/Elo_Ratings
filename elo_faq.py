@@ -71,6 +71,19 @@ _BRILL: List[Section] = [
         ("imp-as-mp", "Why do IMP events count by matchpoint percentage?",
          "Every board is scored as a matchpoint percentage against the other tables, so IMP and "
          "matchpoint events land on one common scale. **Avg_IMP** is shown as well for IMP results."),
+        ("elo-range", "How sure is a rating? What does the ± (Elo_HW) mean?",
+         "**Elo_HW** is the 95% range of the rating, plus or minus. A rating of 1850 with an Elo_HW of 130 "
+         "stands for anything from about 1720 to 1980. The cards and the results at the "
+         "other tables differ from event to event, and that luck never averages out completely.\n\n"
+         "- **When two entrants' ranges overlap, they are not reliably apart.** Their order may be luck and can "
+         "change within days, so read neighbors in the list as a group rather than as first, second and third.\n"
+         "- **It covers luck only.** Everyone starts at the same value, and a new entrant's rating is also still on "
+         "its way from there to their real level. The range does not show that.\n"
+         "- **It narrows as events are played, but not to nothing,** because a rating keeps following recent results. "
+         "With fewer than 10 events the range itself is rough.\n\n"
+         "It is worked out from how much each event moved the rating, with older events counting less, and it "
+         "follows the filters you choose. In simulated histories of 10 to 500 events it covered the "
+         "swings of luck 95 times in 100."),
         ("elo-raw", "What is Elo_Raw?",
          "The rating before it is put on the common scale. Compare players with **Elo**."),
         ("steady-ratings", "How much does one event move my rating, and why doesn't it move on days I don't play?",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import unittest
 
 import numpy as np
@@ -190,6 +191,61 @@ class EloTests(unittest.TestCase):
         self.assertAlmostEqual(delta["H:a"], 8.0)  # half the boards, half the K
 
 
+class RatingRangeTests(unittest.TestCase):
+    """Elo_HW: the 95% range of a rating from the luck of the deals."""
+
+    scale = (DEFAULT_ELO, 20.0)          # 400 / 20: one rating point shows as 20
+
+    def setUp(self) -> None:
+        # Four events; ann finishes only half of the third.
+        self.events = [_board_rows({"H:ann": ann, "H:bob": [50, 50], "R:bot": [-50, 120]}, f"t{day}",
+                                   f"2026-11-0{day}T11:00:00+00:00", types={"R:bot": elo_brill.ROBOT})
+                       for day, ann in enumerate(([200, 200], [-100, 200], [200, 200], [-100, -100]), start=1)]
+        self.events[2] = self.events[2].filter(~((pl.col("Player_ID") == "H:ann") & (pl.col("Board") == 2)))
+        self.boards = pl.concat(self.events)
+
+    def test_formula_on_a_small_history(self) -> None:
+        # Changes +10, -6, +4 at steps 32, 29.2119, 27.0449. Each later event takes back K x ln(10)/400/4 of an error.
+        pull = math.log(10) / 1600
+        k2, k3 = 32 / math.sqrt(1.2), 32 / math.sqrt(1.4)
+        by_hand = 100 * (1 - k2 * pull) ** 2 * (1 - k3 * pull) ** 2 + 36 * (1 - k3 * pull) ** 2 + 16
+        got = None
+        for n, change in enumerate((10.0, -6.0, 4.0)):
+            got = elo_brill.luck_variance(got, elo_brill.k_for(n), change)
+        self.assertAlmostEqual(got, by_hand)
+        self.assertAlmostEqual(got, 134.0167, places=3)
+
+    def test_leaderboard_range_follows_from_the_changes_of_the_rating(self) -> None:
+        for options in ({}, {"exclude_psych": True}, {"board_left_lost": True}, {"exclude_psych": True, "board_left_lost": True}):
+            boards, sessions = elo_brill.rated_selection(self.boards, **options)
+            table = elo_brill.leaderboard(boards, sessions, self.scale)
+            for row in table.iter_rows(named=True):
+                changes = sessions.filter(pl.col("Player_ID") == row["Player_ID"]).sort("Event_Time")["Elo_Delta"].to_list()
+                # An event whose boards were all flagged is not rated: it moves nothing and takes nothing back.
+                changes = [change for change in changes if change]
+                shrink = [1 - elo_brill.k_for(n) * math.log(10) / 1600 for n in range(len(changes))]
+                variance = sum((change * math.prod(shrink[n + 1:])) ** 2 for n, change in enumerate(changes))
+                self.assertEqual(row["Elo_HW"], round(1.96 * math.sqrt(variance) * 20), (options, row["Player_Name"]))
+
+    def test_every_ranked_entrant_has_a_range_beside_the_elo(self) -> None:
+        for scoring_boards in (self.boards, self.events[0]):
+            table = elo_brill.leaderboard(*elo_brill.rated_selection(scoring_boards), self.scale)
+            self.assertEqual(table.height, 3)
+            self.assertEqual(table["Elo_HW"].null_count(), 0)
+            self.assertGreater(table["Elo_HW"].min(), 0)
+            self.assertEqual(table.columns[table.columns.index("Elo") + 1], "Elo_HW")
+        self.assertIn("Elo_HW", elo_brill.METRIC_DEFINITIONS)
+
+    def test_a_date_window_keeps_the_luck_of_the_earlier_events(self) -> None:
+        # The rating of a window is that of its last event, built on the whole history: so is its range.
+        boards, sessions = elo_brill.rated_selection(self.boards)
+        whole = elo_brill.leaderboard(boards, sessions, self.scale)
+        last_day = elo_brill.leaderboard(*(elo_brill.filter_frame(f, date_from="2026-11-04") for f in (boards, sessions)), self.scale)
+        self.assertEqual(last_day["Games"].to_list(), [1, 1, 1])
+        self.assertEqual(last_day.select("Player_ID", "Elo", "Elo_HW").to_dicts(),
+                         whole.select("Player_ID", "Elo", "Elo_HW").to_dicts())
+
+
 class LeaderboardTests(unittest.TestCase):
     def setUp(self) -> None:
         self.types = {"R:bot": elo_brill.ROBOT}
@@ -275,7 +331,7 @@ class LeaderboardTests(unittest.TestCase):
         ann0 = plain.filter(~others).row(0, named=True)
         ann1 = excluded.filter(~others).row(0, named=True)
         # The event is shown as it was played: only the ratings differ.
-        ratings = {"Elo_Before", "Elo_After", "Elo_Delta"}
+        ratings = {"Elo_Before", "Elo_After", "Elo_Delta", "Elo_Luck_Var"}
         self.assertEqual({k: v for k, v in ann1.items() if k not in ratings},
                          {k: v for k, v in ann0.items() if k not in ratings})
         # ann's flagged board was her best (100%); without it her score is 87.5%, against the same field.
@@ -329,7 +385,7 @@ class LeaderboardTests(unittest.TestCase):
         self.assertAlmostEqual(b["Elo_After"], elo_brill.calculate_elo_from_percentage(
             b["Elo_Before"], 50.0, b["Field_Elo"], k_factor=elo_brill.k_for(0) * 2 / 3))
         # only the rating changes: boards, percentage and ranks stay those of the finished boards
-        ratings = ("Elo_Before", "Elo_After", "Elo_Delta", "Field_Elo")
+        ratings = ("Elo_Before", "Elo_After", "Elo_Delta", "Field_Elo", "Elo_Luck_Var")
         self.assertTrue(plain.drop(ratings).equals(lost.drop(ratings)))
         self.assertTrue(plain.filter(others).equals(lost.filter(others)))          # one event: the others don't move
         table = elo_brill.leaderboard(boards, lost, self.scale, min_games=1)

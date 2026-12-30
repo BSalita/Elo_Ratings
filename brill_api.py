@@ -56,7 +56,7 @@ DATE_RANGE_PATTERN = "^(" + "|".join(elo_brill.DATE_RANGE_OPTIONS) + ")$"
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SELECTIONS_KEPT = 8
 # Columns every leaderboard row keeps; the rest come from the ranking (elo_brill.RANKINGS).
-_IDENTITY = ("Elo_Rank", "Player_Name", "Type", "Elo", "Games", "Boards", "Avg_Pct", "Avg_IMP", "Last_Played", "Player_ID")
+_IDENTITY = ("Elo_Rank", "Player_Name", "Type", "Elo", "Elo_HW", "Games", "Boards", "Avg_Pct", "Avg_IMP", "Last_Played", "Player_ID")
 _ELO_EXTRA = ("Title", "ACBL_Elo_Est", "ACBL_Elo_Lo", "ACBL_Elo_Hi", "Events_Left", "Wins", "Elo_Raw")
 
 _lock = threading.Lock()
@@ -327,6 +327,8 @@ def schema() -> Dict[str, Any]:
             "sessions: Boards < Boards_In_Event = the entrant did not finish the event; Board_Left_Pct is then the worst "
             "Pct_NS any table had on the first board without a result, and with board_left_lost that board counts in "
             "Elo_After. Boards, Pct, IMP and Score count the finished boards.",
+            "sessions: Elo_Luck_Var = the variance of Elo_After from the luck of the deals; the leaderboard's Elo_HW is "
+            "1.96 times its square root, on the displayed scale.",
             "Is_OffSys marks a board with a call far outside the GIB 2/1 card (OffSys_Rules, OffSys_Text say which).",
             "Player_ID: H: humans (a hash of the site's account id), R: robots (the robot name), S: replay robots "
             "(only with shadow_robots; Type 'Robot (replay)').",
@@ -367,7 +369,7 @@ def leaderboard(ranking: str, event: str, scoring: str, date_range: str, date_fr
                            if exclude_psych else None),
         "board_left_counted": ({"events": left.height, "entrants": left["Player_ID"].n_unique()}
                                if board_left_lost else None),
-        "definitions": definitions([*lead, "Elo", "Avg_Pct", "Avg_IMP", *(_ELO_EXTRA if ranking == "Elo" else ())]),
+        "definitions": definitions([*lead, "Elo", "Elo_HW", "Avg_Pct", "Avg_IMP", *(_ELO_EXTRA if ranking == "Elo" else ())]),
         **_shadow_note(filters),
         **_meta(),
     }

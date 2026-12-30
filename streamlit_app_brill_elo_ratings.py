@@ -79,7 +79,7 @@ RANKING_TITLES = {
     "Off-system calls": "Off-System Calls (most frequent first)",
 }
 RANKING_NOTES = {
-    "Elo": ("Elo", "ACBL_Elo_Est", "Events_Left", "Avg_Pct", "Avg_IMP", "Wins"),
+    "Elo": ("Elo", "Elo_HW", "ACBL_Elo_Est", "Events_Left", "Avg_Pct", "Avg_IMP", "Wins"),
     "Declarer": ("Declarer_vs_Field", "Declarer_vs_Field_HW", "DD_Tricks_Diff_Avg", "Declarer_Pct"),
     "Defender": ("Defense_vs_Field", "Defense_vs_Field_HW", "Defense_Tricks_Diff_Avg", "Defender_Pct"),
     "Bidding": ("Bid_IMP_Avg", "Bid_IMP_HW", "Bid_Pct", "Field_Contract_Rate_Pct"),
@@ -309,6 +309,8 @@ def _leaderboard_grid(df: pl.DataFrame, key: str, rank_column: str) -> Any:
     gb.configure_column(rank_column, pinned="left", width=120)
     gb.configure_column("Player_Name", pinned="left", width=180)
     gb.configure_column("Type", width=90)
+    gb.configure_column("Elo", width=90)
+    gb.configure_column("Elo_HW", width=100)
     grid_options = gb.build()
     grid_options["onRowClicked"] = _ranking_row_click_jscode()
     grid_options["getRowStyle"] = _REPLAY_ROW_STYLE

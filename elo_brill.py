@@ -693,6 +693,19 @@ def _k(k_factor: Optional[float]) -> Callable[[int], float]:
     return k_for if k_factor is None else (lambda _n: k_factor)
 
 
+# Luck in a rating. Each event's change is one draw of the luck of its deals; an error in the rating pulls the next
+# expectation the same way, so every later event takes back K x _ELO_PULL of it (the slope of the Elo curve at an even
+# score). Worked out and tested by simulation for the book's Appendix M (src/superhuman-paper/scripts/
+# elo_interval_sim.py: within 3% of the true spread and 95% coverage from 10 to 500 events).
+_ELO_PULL = math.log(10) / 400 * 0.25
+
+
+def luck_variance(before: Optional[float], k: float, change: float) -> float:
+    """Variance of a rating from the luck of the deals after one more event: the variance before it, shrunk by what
+    that event takes back at step k, plus the square of the event's change. before is None ahead of the first."""
+    return (before or 0.0) * (1.0 - k * _ELO_PULL) ** 2 + change * change
+
+
 def rate_sessions(sessions: pl.DataFrame, k_factor: Optional[float] = None, board_left_lost: bool = False) -> pl.DataFrame:
     """Replay Elo over the events in time order.
 
@@ -707,9 +720,14 @@ def rate_sessions(sessions: pl.DataFrame, k_factor: Optional[float] = None, boar
     on it (Board_Left_Pct). The later boards count in neither way, so they
     leave the rating where it was. Without it only the finished boards count,
     and leaving a bad board costs nothing.
+
+    Elo_Luck_Var is the variance of Elo_After from the luck of the deals
+    (luck_variance), null until the entrant's first rated event.
     """
     k = _k(k_factor)
     ratings: Dict[str, float] = {}
+    variances: Dict[str, float] = {}
+    luck: List[Optional[float]] = []
     games: Dict[str, int] = {}
     before: List[Optional[float]] = []
     after: List[Optional[float]] = []
@@ -729,17 +747,21 @@ def rate_sessions(sessions: pl.DataFrame, k_factor: Optional[float] = None, boar
             if pct is None or len(ids) < 2:
                 after.append(rating)
                 field.append(None)
+                luck.append(variances.get(player))
                 continue
             others = (total - rating) / (len(ids) - 1)
             n = games.get(player, 0)
             ratings[player] = calculate_elo_from_percentage(rating, pct, others, k_factor=k(n) * weight)
             games[player] = n + 1
+            variances[player] = luck_variance(variances.get(player), k(n), ratings[player] - rating)
             after.append(ratings[player])
             field.append(others)
+            luck.append(variances[player])
     return sessions.with_columns(
         pl.Series("Elo_Before", before, dtype=pl.Float64),
         pl.Series("Elo_After", after, dtype=pl.Float64),
         pl.Series("Field_Elo", field, dtype=pl.Float64),
+        pl.Series("Elo_Luck_Var", luck, dtype=pl.Float64),
     ).with_columns((pl.col("Elo_After") - pl.col("Elo_Before")).alias("Elo_Delta"))
 
 
@@ -748,8 +770,8 @@ def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor:
     """sessions with each entrant who made an off-system call (Is_OffSys, the "psych bids") re-rated without
     those boards; everyone else's rows are returned unchanged.
 
-    Only the ratings change (Elo_Before, Elo_After, Elo_Delta). Boards, Pct, IMP, Score and the ranks describe the
-    event as played, so a percentage always belongs to the rank beside it. The re-rated entrant keeps the field it
+    Only the ratings change (Elo_Before, Elo_After, Elo_Delta, Elo_Luck_Var). Boards, Pct, IMP, Score and the
+    ranks describe the event as played, so a percentage always belongs to the rank beside it. The re-rated entrant keeps the field it
     met in each event (Field_Elo of the replay over all boards), so the other entrants' ratings, robots included, do
     not move. An event whose boards were all flagged leaves the entrant's rating where it was; before the first
     rated event there is none (null), and the leaderboard leaves such an entrant out. With board_left_lost, the board
@@ -766,15 +788,17 @@ def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor:
     )
     redo = (
         sessions.filter(pl.col("Player_ID").is_in(ids))
-        .drop("Elo_Before", "Elo_After", "Elo_Delta")
+        .drop("Elo_Before", "Elo_After", "Elo_Delta", "Elo_Luck_Var")
         .join(clean, on=["tournament_id", "Player_ID"], how="left")
         .sort("Event_Time", "tournament_id")
     )
     k = _k(k_factor)
     ratings: Dict[str, float] = {}
+    variances: Dict[str, float] = {}
     games: Dict[str, int] = {}
     before: List[Optional[float]] = []
     after: List[Optional[float]] = []
+    luck: List[Optional[float]] = []
     for player, pct, played, in_event, field, left_pct in redo.select(
             "Player_ID", "_rated_pct", "_rated_boards", "Boards_In_Event", "Field_Elo", "Board_Left_Pct").iter_rows():
         if board_left_lost:
@@ -783,13 +807,17 @@ def exclude_psych_boards(boards: pl.DataFrame, sessions: pl.DataFrame, k_factor:
         before.append(rating)
         if pct is not None and field is not None:
             n = games.get(player, 0)
-            rating = calculate_elo_from_percentage(rating, pct, field, k_factor=k(n) * played / in_event)
+            start = rating
+            rating = calculate_elo_from_percentage(start, pct, field, k_factor=k(n) * played / in_event)
             ratings[player] = rating
+            variances[player] = luck_variance(variances.get(player), k(n), rating - start)
             games[player] = n + 1
         after.append(rating)
+        luck.append(variances.get(player))
     redo = redo.with_columns(
         pl.Series("Elo_Before", before, dtype=pl.Float64),
         pl.Series("Elo_After", after, dtype=pl.Float64),
+        pl.Series("Elo_Luck_Var", luck, dtype=pl.Float64),
     ).with_columns((pl.col("Elo_After") - pl.col("Elo_Before")).alias("Elo_Delta"))
     return pl.concat([sessions.filter(~pl.col("Player_ID").is_in(ids)), redo.select(sessions.columns)]).sort(
         "Event_Time", "tournament_id", "Pct_Rank", "Player_ID")
@@ -1011,7 +1039,7 @@ def acbl_equivalent(table: pl.DataFrame, sessions: pl.DataFrame) -> pl.DataFrame
 
 
 LEADERBOARD_COLUMNS = (
-    "Elo_Rank", "Player_Name", "Type", "Elo", "Title", "ACBL_Elo_Est", "ACBL_Elo_Lo", "ACBL_Elo_Hi",
+    "Elo_Rank", "Player_Name", "Type", "Elo", "Elo_HW", "Title", "ACBL_Elo_Est", "ACBL_Elo_Lo", "ACBL_Elo_Hi",
     "Games", "Events_Left", "Boards", "Avg_Pct", "Avg_IMP", "Wins",
     "Declarer_Rank", "Declarer_vs_Field", "Declarer_vs_Field_HW", "DD_Tricks_Diff_Avg", "DD_Tricks_Declared", "Declarer_Pct",
     "Defender_Rank", "Defense_vs_Field", "Defense_vs_Field_HW", "Defense_Tricks_Diff_Avg", "Boards_Defended", "Defender_Pct",
@@ -1026,6 +1054,9 @@ METRIC_DEFINITIONS = {
     "Elo": "Rating replayed over the selected events alone, as it stood after the player's latest "
            "event in the date range, on a fixed chess-style scale: 1500 and 400 are the mean and "
            "standard deviation of the all-event ratings of the players with 10 or more events.",
+    "Elo_HW": "95% range of Elo (plus or minus) from the luck of the deals. Entrants whose ranges overlap are not "
+              "reliably apart. It covers luck only: a new entrant's rating is also still on its way from the starting "
+              "value, and with fewer than 10 events the range itself is rough.",
     "Avg_Pct": "Mean board matchpoint percentage against the other tables, IMP events included.",
     "Events_Left": "Events, of those in Games, that the entrant did not finish. Events left before the first finished "
                    "board are not in this data.",
@@ -1280,6 +1311,7 @@ def leaderboard(
         (pl.col("Site_Rank") == 1).sum().cast(pl.Int32).alias("Wins"),
         pl.col("Date").last().alias("Last_Played"),
         pl.col("Elo_After").last().alias("Elo_Raw"),
+        pl.col("Elo_Luck_Var").last(),
     ).filter((pl.col("Games") >= min_games) & pl.col("Elo_Raw").is_not_null())
     if played.is_empty():
         return pl.DataFrame(schema={column: pl.String for column in LEADERBOARD_COLUMNS})
@@ -1320,6 +1352,10 @@ def leaderboard(
     mean, sd = scale
     table = table.with_columns(
         pl.col("Elo_Raw").map_elements(lambda r: int(round(zscore_to_chess(r, mean, sd))), return_dtype=pl.Int32).alias("Elo"),
+        # On the displayed scale, like Elo itself. Empty rather than 0 when a single event went exactly as expected:
+        # that says nothing about luck. A scale without spread has no range either.
+        (1.96 * pl.col("Elo_Luck_Var").sqrt() * (CHESS_DISPLAY_SD / sd if sd > 0 else None))
+        .round(0).cast(pl.Int32).replace(0, None).alias("Elo_HW"),
     ).with_columns(
         pl.col("Elo").map_elements(get_elo_title, return_dtype=pl.String).alias("Title"),
     )

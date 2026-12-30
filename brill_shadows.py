@@ -234,7 +234,7 @@ def shadow_sessions(boards: pl.DataFrame, real_sessions: pl.DataFrame, k_factor:
     (real_sessions, rated without the shadows), so no shadow moves anyone. K is the entrants' (elo_brill.k_for of the
     shadow's own rated events so far) unless k_factor fixes it.
     """
-    from elo_brill import _k, session_table  # late: elo_brill imports this module
+    from elo_brill import _k, luck_variance, session_table  # late: elo_brill imports this module
 
     k = _k(k_factor)
     games: Dict[str, int] = {}
@@ -249,7 +249,9 @@ def shadow_sessions(boards: pl.DataFrame, real_sessions: pl.DataFrame, k_factor:
     )
     sessions = sessions.join(field, on="tournament_id", how="inner").sort("Event_Time", "tournament_id", "Player_ID")
     pct_rank, imp_rank, site_rank, before, after = [], [], [], [], []
+    luck: List[Optional[float]] = []
     ratings: Dict[str, float] = {}
+    variances: Dict[str, float] = {}
     for r in sessions.iter_rows(named=True):
         p_rank = _as_if_rank(r["Pct"], r["_pcts"])
         i_rank = _as_if_rank(r["IMP"], r["_imps"])
@@ -263,14 +265,17 @@ def shadow_sessions(boards: pl.DataFrame, real_sessions: pl.DataFrame, k_factor:
             rating = calculate_elo_from_percentage(
                 rating, r["Pct"], r["Field_Elo"], k_factor=k(n) * r["Boards"] / r["Boards_In_Event"])
             ratings[r["Player_ID"]] = rating
+            variances[r["Player_ID"]] = luck_variance(variances.get(r["Player_ID"]), k(n), rating - before[-1])
             games[r["Player_ID"]] = n + 1
         after.append(rating)
+        luck.append(variances.get(r["Player_ID"]))
     sessions = sessions.drop("_pcts", "_imps").with_columns(
         pl.Series("Pct_Rank", pct_rank, dtype=pl.Int32),
         pl.Series("IMP_Rank", imp_rank, dtype=pl.Int32),
         pl.Series("Site_Rank", site_rank, dtype=pl.Int32),
         pl.Series("Elo_Before", before, dtype=pl.Float64),
         pl.Series("Elo_After", after, dtype=pl.Float64),
+        pl.Series("Elo_Luck_Var", luck, dtype=pl.Float64),
     ).with_columns((pl.col("Elo_After") - pl.col("Elo_Before")).alias("Elo_Delta"))
     return sessions.select([c for c in real_sessions.columns if c in sessions.columns])
 

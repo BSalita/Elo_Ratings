@@ -90,7 +90,8 @@ def test_shadow_event_is_shown_as_played_when_psych_bids_are_excluded():
         return sessions.filter(brill_shadows.shadow_flag()).row(0, named=True)
 
     played, rated = row(False), row(True)
-    ratings = {"Elo_Before", "Elo_After", "Elo_Delta"}
+    ratings = {"Elo_Before", "Elo_After", "Elo_Delta", "Elo_Luck_Var"}
+    assert rated["Elo_Luck_Var"] == pytest.approx(rated["Elo_Delta"] ** 2)      # a first event: its change alone
     assert {k: v for k, v in rated.items() if k not in ratings} == {k: v for k, v in played.items() if k not in ratings}
     # Board 1 alone (66.7%) rates it, with half the weight: one of the two boards.
     assert rated["Elo_After"] == pytest.approx(
