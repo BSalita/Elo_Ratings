@@ -72,6 +72,9 @@ SHADOW_PATH = CACHE_DIR / brill_shadows.SHADOW_FILE
 # Bump when a fragment's columns or their meaning change; old fragments are rebuilt.
 SCHEMA_VERSION = 3  # 2: IMP_NS on the WBF table (2026-11-26); 3: Auction (2026-12-12)
 
+# Deprecated event series, one event each: they count for nothing here (owner, 2026-12-30). Their fragments stay on disk.
+RETIRED_EVENT_TYPES = ("EBU Sunday", "Daily MP - 2025.08.20")
+
 SEATS = ("N", "E", "S", "W")
 STRAINS = "SHDCN"
 DD_COLUMNS = tuple(f"DD_{seat}_{strain}" for seat in SEATS for strain in STRAINS)
@@ -891,11 +894,16 @@ def dataset_exists() -> bool:
     return BOARDS_PATH.is_file() and SESSIONS_PATH.is_file() and METADATA_PATH.is_file()
 
 
+def without_retired_events(boards: pl.DataFrame) -> pl.DataFrame:
+    """The board results without the events of RETIRED_EVENT_TYPES."""
+    return boards.filter(~pl.col("Event_Type").is_in(RETIRED_EVENT_TYPES).fill_null(False))
+
+
 def load_dataset() -> Dict[str, Any]:
-    """{boards, sessions, metadata} as last built."""
+    """{boards, sessions, metadata} as last built, without the retired events."""
     if not dataset_exists():
         raise FileNotFoundError(f"No Brill Elo dataset in {CACHE_DIR}. Run build_brill_elo_parquets.py.")
-    boards = brill_deviations.add_deviation_flags(add_bidding_scores(pl.read_parquet(BOARDS_PATH)))
+    boards = brill_deviations.add_deviation_flags(add_bidding_scores(without_retired_events(pl.read_parquet(BOARDS_PATH))))
     raw = pl.read_parquet(SHADOW_PATH) if SHADOW_PATH.is_file() else pl.DataFrame(schema=brill_shadows.RAW_SCHEMA)
     shadows = brill_shadows.shadow_boards(boards, raw)
     if not shadows.is_empty():
@@ -904,7 +912,8 @@ def load_dataset() -> Dict[str, Any]:
         "boards": boards,
         # Rated here rather than read from SESSIONS_PATH, so the ratings always follow this code's K.
         "sessions": rate_sessions(session_table(boards)),
-        "metadata": read_metadata(),
+        "metadata": {**read_metadata(), "tournaments": boards["tournament_id"].n_unique(),
+                     "first_date": boards["Date"].min(), "last_date": boards["Date"].max()},
         "shadow_boards": shadows,
         "shadow_robots": brill_shadows.available(raw),
     }

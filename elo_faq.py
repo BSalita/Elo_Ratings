@@ -116,8 +116,8 @@ _BRILL: List[Section] = [
         ("vs-leaderboard", "Why do the numbers differ from the Brill leaderboard (brill.7nt.info)?",
          "They measure different things. The leaderboard ranks by **average result per board**, with "
          "IMP and matchpoint events in separate tables. This app ranks by **Elo**, pooled across both. "
-         "Event counts can also differ a little: this app counts entries that did not finish an event, "
-         "and the EBU Sunday event of 2026-08-15. An event that was not finished also counts differently: see "
+         "Event counts can also differ a little: this app counts entries that did not finish an event. "
+         "An event that was not finished also counts differently: see "
          "the question about leaving an event."),
         ("skill-rankings", "What do the Declarer, Defender, Bidding, Opening Lead and Par rankings measure?",
          "Each compares a player's results with double dummy (perfect play with all hands seen): "

@@ -112,6 +112,17 @@ class BiddingScoreTests(unittest.TestCase):
         self.assertEqual(table["Bidding_Rank"].to_list(), [1, 2, 3])
 
 
+class RetiredEventTests(unittest.TestCase):
+    def test_retired_events_count_for_nothing_and_others_stay(self) -> None:
+        keep = _board_rows({"robot:A": [100, -50], "robot:B": [-50, 100]})
+        gone = pl.concat([
+            _board_rows({"robot:A": [100], "robot:C": [-50]}, tournament_id=f"old{n}").with_columns(pl.lit(name).alias("Event_Type"))
+            for n, name in enumerate(elo_brill.RETIRED_EVENT_TYPES)])
+        left = elo_brill.without_retired_events(pl.concat([gone, keep]))
+        self.assertEqual(left["tournament_id"].unique().to_list(), ["t1"])
+        self.assertEqual(left.height, keep.height)
+
+
 class FieldScoreTests(unittest.TestCase):
     def test_imp_scale_is_the_wbf_table_at_every_band_edge(self) -> None:
         # (difference, IMPs) at each band's bottom and top edge: WBF table and Brill's js/scoring.js.

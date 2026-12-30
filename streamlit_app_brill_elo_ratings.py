@@ -585,6 +585,8 @@ def main() -> None:
     metadata = elo_brill.read_metadata()
     version = elo_brill.dataset_version(metadata)
     dataset = _load_dataset(version)
+    # The events that count, not those on disk (elo_brill.RETIRED_EVENT_TYPES); checked_at stays the newest.
+    metadata = {**metadata, **{key: dataset["metadata"][key] for key in ("tournaments", "first_date", "last_date")}}
     all_boards: pl.DataFrame = dataset["boards"]
     all_sessions: pl.DataFrame = dataset["sessions"]
 
