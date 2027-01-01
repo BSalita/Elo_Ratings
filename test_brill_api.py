@@ -139,6 +139,10 @@ class BrillApiTests(unittest.TestCase):
             self.assertLess(a["bob"]["Elo_Raw"], b["bob"]["Elo_Raw"])
             self.assertEqual(a["bob"]["Boards"], b["bob"]["Boards"])
             self.assertIn("Events_Left", lost["definitions"])
+            for ranking in elo_brill.RANKINGS:                                     # in every ranking, not only Elo
+                answer = self.get("/brill/leaderboard", min_games=1, ranking=ranking)
+                self.assertEqual({r["Player_Name"]: r["Events_Left"] for r in answer["rows"]}, {"ann": 0, "bob": 1, "bot": 0})
+                self.assertIn("Events_Left", answer["definitions"])
             for flag, answer in ((True, lost), (False, plain)):                    # both as the page computes them
                 rated = elo_brill.rated_selection(boards, exclude_psych=True, board_left_lost=flag)
                 expected = elo_brill.leaderboard(*rated, self.data["scale"], min_games=1)

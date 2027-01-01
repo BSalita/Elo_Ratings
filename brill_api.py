@@ -56,8 +56,8 @@ DATE_RANGE_PATTERN = "^(" + "|".join(elo_brill.DATE_RANGE_OPTIONS) + ")$"
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SELECTIONS_KEPT = 8
 # Columns every leaderboard row keeps; the rest come from the ranking (elo_brill.RANKINGS).
-_IDENTITY = ("Elo_Rank", "Player_Name", "Type", "Elo", "Elo_HW", "Games", "Boards", "Avg_Pct", "Avg_IMP", "Last_Played", "Player_ID")
-_ELO_EXTRA = ("Title", "ACBL_Elo_Est", "ACBL_Elo_Lo", "ACBL_Elo_Hi", "Events_Left", "Wins", "Elo_Raw")
+_IDENTITY = ("Elo_Rank", "Player_Name", "Type", "Elo", "Elo_HW", "Games", "Events_Left", "Boards", "Avg_Pct", "Avg_IMP", "Last_Played", "Player_ID")
+_ELO_EXTRA = ("Title", "ACBL_Elo_Est", "ACBL_Elo_Lo", "ACBL_Elo_Hi", "Wins", "Elo_Raw")
 
 _lock = threading.Lock()
 _cache: Dict[str, Any] = {"built_at": None, "dataset": None, "selections": OrderedDict()}
@@ -369,7 +369,7 @@ def leaderboard(ranking: str, event: str, scoring: str, date_range: str, date_fr
                            if exclude_psych else None),
         "board_left_counted": ({"events": left.height, "entrants": left["Player_ID"].n_unique()}
                                if board_left_lost else None),
-        "definitions": definitions([*lead, "Elo", "Elo_HW", "Avg_Pct", "Avg_IMP", *(_ELO_EXTRA if ranking == "Elo" else ())]),
+        "definitions": definitions([*lead, "Elo", "Elo_HW", "Events_Left", "Avg_Pct", "Avg_IMP", *(_ELO_EXTRA if ranking == "Elo" else ())]),
         **_shadow_note(filters),
         **_meta(),
     }
