@@ -108,7 +108,7 @@ class BiddingScoreTests(unittest.TestCase):
         boards = _board_rows({"H:a": [100, 100], "H:b": [-50, 100], "H:c": [-50, -50]})
         sessions = elo_brill.rate_sessions(elo_brill.session_table(boards))
         table = elo_brill.order_for_ranking(elo_brill.leaderboard(boards, sessions, (DEFAULT_ELO, 1.0)), "Bidding")
-        self.assertEqual(table.columns[:7], ["Bidding_Rank", "Player_Name", "Type", "Bid_IMP_Avg", "Bid_IMP_HW", "Bid_Pct", "Field_Contract_Rate_Pct"])
+        self.assertEqual(table.columns[:8], ["Bidding_Rank", "Player_Name", "Type", "Events_Left", "Bid_IMP_Avg", "Bid_IMP_HW", "Bid_Pct", "Field_Contract_Rate_Pct"])
         self.assertEqual(table["Player_Name"].to_list(), ["a", "b", "c"])
         self.assertEqual(table["Bidding_Rank"].to_list(), [1, 2, 3])
 
@@ -318,7 +318,7 @@ class LeaderboardTests(unittest.TestCase):
         self.assertEqual(flagged["Board"].to_list(), [1])
         self.assertIn("tournament=t1&entrant=ann", flagged["Postmortem_URL"][0])
         ordered = elo_brill.order_for_ranking(table, "Off-system calls")
-        self.assertEqual(ordered.columns[:4], ["OffSys_Rank", "Player_Name", "Type", "OffSys_Per_100"])
+        self.assertEqual(ordered.columns[:5], ["OffSys_Rank", "Player_Name", "Type", "Events_Left", "OffSys_Per_100"])
 
     def test_exclude_psych_rerates_only_entrants_with_flagged_boards(self) -> None:
         # Board 1 (a 12-count 1NT) is flagged for everyone in the fixture; flag it for ann only.
@@ -390,6 +390,12 @@ class LeaderboardTests(unittest.TestCase):
         self.assertTrue(plain.filter(others).equals(lost.filter(others)))          # one event: the others don't move
         table = elo_brill.leaderboard(boards, lost, self.scale, min_games=1)
         self.assertEqual({r["Player_Name"]: r["Events_Left"] for r in table.to_dicts()}, {"ann": 1, "bob": 0, "bot": 0})
+        self.assertEqual(table.filter(elo_brill.left_often())["Player_Name"].to_list(), ["ann"])
+        edge = pl.DataFrame({"Games": [10, 70, 100, 10], "Events_Left": [1, 7, 9, 0]})              # exactly 10% is marked
+        self.assertEqual(edge.select(elo_brill.left_often()).to_series().to_list(), [True, True, False, False])
+        for ranking, (rank_column, _) in elo_brill.RANKINGS.items():               # beside the name in every skill ranking
+            self.assertEqual(elo_brill.order_for_ranking(table, ranking).columns[:4],
+                             [rank_column, "Player_Name", "Type", "Elo" if ranking == "Elo" else "Events_Left"])
         history = elo_brill.player_sessions(lost, "H:ann").row(0, named=True)
         self.assertEqual((history["Boards"], history["Boards_In_Event"], history["Pct"]), (1, 3, 100.0))
 

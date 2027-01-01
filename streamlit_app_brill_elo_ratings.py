@@ -101,6 +101,7 @@ BRILL_URL_PARAMS = {
     "min_games": {"session_key": "brill_min_games", "parser": coerce_int(1, 100), "default": DEFAULT_MIN_GAMES},
     "exclude_psych": {"session_key": "brill_exclude_psych", "parser": coerce_bool, "default": True},
     "board_left_lost": {"session_key": "brill_board_left_lost", "parser": coerce_bool, "default": True},
+    "mark_left": {"session_key": "brill_mark_left", "parser": coerce_bool, "default": True},
     # Replay robots shown beside the entrants: comma-separated short names (MortyAI,MortyAINovel); none by default.
     "replays": {"session_key": "brill_replays", "parser": str, "default": ""},
 }
@@ -154,7 +155,7 @@ function(params) {
 """)
 
 
-def _pdf_frame(df: pl.DataFrame, sort_model: list) -> pl.DataFrame:
+def _pdf_frame(df: pl.DataFrame, sort_model: list, mark_left: bool = True) -> pl.DataFrame:
     """The leaderboard as the grid shows it, for the PDF: same order (replay rows at their own places) and
     replay ranks in parentheses."""
     model = [m for m in (sort_model or []) if m.get("colId") in df.columns]
@@ -165,12 +166,44 @@ def _pdf_frame(df: pl.DataFrame, sort_model: list) -> pl.DataFrame:
             df = df.reverse()
     else:
         df = apply_aggrid_sort_model(df, model)
+    if mark_left and {"Events_Left", "Games"} <= set(df.columns):           # the mark of the page's amber cells, as text
+        share = 100 * pl.col("Events_Left") / pl.col("Games")
+        df = df.with_columns(
+            pl.when(elo_brill.left_often()).then(pl.format("{} ({}%)", pl.col("Events_Left"), share.round(0).cast(pl.Int32)))
+            .otherwise(pl.col("Events_Left").cast(pl.String)).alias("Events_Left"))
     if "Type" not in df.columns:
         return df
     replay = pl.col("Type") == brill_shadows.SHADOW_TYPE
     ranks = [c for c in df.columns if c in elo_brill.RANK_VALUES]
     return df.with_columns(
         pl.when(replay).then(pl.format("({})", pl.col(c))).otherwise(pl.col(c).cast(pl.String)).alias(c) for c in ranks)
+
+
+# Entrants who left elo_brill.LEFT_OFTEN_PCT percent or more of their events: amber name and Events_Left, with the share.
+LEFT_OFTEN_COLOR = "#ffd98a"
+_LEFT_OFTEN_JS = f"params.data && 100 * params.data.Events_Left >= {elo_brill.LEFT_OFTEN_PCT} * params.data.Games"
+_LEFT_OFTEN_STYLE = JsCode("""
+function(params) {
+    const style = {'color': 'black', 'font-size': '12px', 'background-color': ''};
+    if (""" + _LEFT_OFTEN_JS + """) { style['background-color'] = '""" + LEFT_OFTEN_COLOR + """'; }
+    return style;
+}
+""")
+_LEFT_OFTEN_FORMATTER = JsCode("""
+function(params) {
+    if (params.value === null || params.value === undefined) { return ''; }
+    if (""" + _LEFT_OFTEN_JS + """) {
+        return params.value + ' (' + Math.round(100 * params.value / params.data.Games) + '%)';
+    }
+    return String(params.value);
+}
+""")
+_LEFT_OFTEN_TOOLTIP = JsCode("""
+function(params) {
+    return (""" + _LEFT_OFTEN_JS + """)
+        ? 'Did not finish ' + params.data.Events_Left + ' of ' + params.data.Games + ' events' : null;
+}
+""")
 
 
 # Replay (shadow) robot rows: tinted and italic in every grid.
@@ -298,7 +331,7 @@ def _selected_row(response: Any) -> Optional[Any]:
     return selected.iloc[0] if hasattr(selected, "iloc") else selected[0]
 
 
-def _leaderboard_grid(df: pl.DataFrame, key: str, rank_column: str) -> Any:
+def _leaderboard_grid(df: pl.DataFrame, key: str, rank_column: str, mark_left: bool = True) -> Any:
     """The leaderboard: paged, one row selectable, sort remembered for the PDF."""
     display_df = df.to_pandas(use_pyarrow_extension_array=False)
     coerce_numeric_columns(display_df)
@@ -308,6 +341,11 @@ def _leaderboard_grid(df: pl.DataFrame, key: str, rank_column: str) -> Any:
     _configure_columns(gb, display_df, hidden=("Player_ID",))
     gb.configure_column(rank_column, pinned="left", width=120)
     gb.configure_column("Player_Name", pinned="left", width=180)
+    gb.configure_column("Events_Left", width=120)
+    if mark_left:
+        mark = dict(cellStyle=_LEFT_OFTEN_STYLE, tooltipValueGetter=_LEFT_OFTEN_TOOLTIP)
+        gb.configure_column("Player_Name", **mark)
+        gb.configure_column("Events_Left", valueFormatter=_LEFT_OFTEN_FORMATTER, **mark)
     gb.configure_column("Type", width=90)
     gb.configure_column("Elo", width=90)
     gb.configure_column("Elo_HW", width=100)
@@ -543,6 +581,14 @@ def _sidebar(event_types: List[str], robots: List[tuple[str, str, str]]) -> Dict
                  "as the worst result any table had on it. Later boards don't count. Unticked, only the finished "
                  f"boards count. [FAQ]({FAQ_LINK})",
         )
+        if "brill_mark_left" not in st.session_state:
+            st.session_state.brill_mark_left = True
+        mark_left = st.checkbox(
+            f"Left {elo_brill.LEFT_OFTEN_PCT}%+ of their events unfinished", key="brill_mark_left",
+            help=f"Marks in amber the entrants who did not finish {elo_brill.LEFT_OFTEN_PCT}% or more of their events in "
+                 "the current selection, with the share in Events_Left. It changes no rating or rank. People also stop "
+                 "for lack of time; Brill keeps no reason.",
+        )
         shadows = _replay_robot_list(robots)
         generate_pdf = st.button("Export Report to PDF File", width="stretch")
         st.caption("PDF uses the leaderboard's last column sort.")
@@ -562,6 +608,7 @@ def _sidebar(event_types: List[str], robots: List[tuple[str, str, str]]) -> Dict
         "name_filter": name_filter, "date_range": date_range, "min_games": int(min_games),
         "exclude_psych": bool(exclude_psych),
         "board_left_lost": bool(board_left_lost),
+        "mark_left": bool(mark_left),
         "shadows": shadows,
         "generate_pdf": generate_pdf,
     }
@@ -689,7 +736,7 @@ def main() -> None:
             "who joined later, or played harder deals, is not ranked up or down for the boards they happened "
             "to get. The **_HW** column is the 95% range: ranks closer together than that are not reliably apart."
         )
-    for column in RANKING_NOTES[ranking]:
+    for column in (*RANKING_NOTES[ranking], *(() if ranking == "Elo" else ("Events_Left",))):
         if not (ranking == "Elo" and column == "Elo"):
             st.caption(f"**{column}**: {elo_brill.METRIC_DEFINITIONS[column]}")
 
@@ -701,14 +748,20 @@ def main() -> None:
         if shown.is_empty():
             st.info("No players match the Players and name filters.")
         else:
+            if choices["mark_left"] and shown.select(elo_brill.left_often().any()).item():
+                st.markdown(
+                    f'<span style="background:{LEFT_OFTEN_COLOR};color:black;padding:0 6px;border-radius:3px">Amber</span> '
+                    f"Left {elo_brill.LEFT_OFTEN_PCT}%+ of their events unfinished (the share is in Events_Left). "
+                    "Every skill ranking counts finished boards only. People also stop for lack of time; Brill keeps "
+                    "no reason.", unsafe_allow_html=True)
             st.caption("Click a row to view the player's event history")
             rank_column = elo_brill.RANKINGS[ranking][0]
             grid_key = "brill_lb_" + "_".join(_aggrid_key_part(str(part)) for part in (
                 ranking, choices["player_type"], choices["event_choice"], choices["scoring"],
                 choices["date_range"], choices["min_games"], choices["name_filter"], choices["exclude_psych"],
-                choices["board_left_lost"], "-".join(choices["shadows"]), version,
+                choices["board_left_lost"], choices["mark_left"], "-".join(choices["shadows"]), version,
             ))
-            row = _selected_row(_leaderboard_grid(shown, grid_key, rank_column))
+            row = _selected_row(_leaderboard_grid(shown, grid_key, rank_column, choices["mark_left"]))
             if row is not None:
                 _show_player_history(sessions, boards, row, key_suffix=grid_key[-40:])
             st.session_state.display_df = shown.drop("Player_ID")
@@ -722,6 +775,7 @@ def main() -> None:
                 st.session_state.display_df,
                 st.session_state.get(LEADERBOARD_SORT_MODEL_KEY)
                 or [{"colId": st.session_state.report_rank_column, "sort": "asc"}],
+                mark_left=choices["mark_left"],
             )
             pdf_bytes = create_pdf(
                 [

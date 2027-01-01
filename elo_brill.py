@@ -1409,10 +1409,22 @@ def sort_by_rank(table: pl.DataFrame, column: str) -> pl.DataFrame:
     return table.sort(by, descending=descending, nulls_last=True)
 
 
+# An entrant who did not finish this percentage of their events, or more, is marked on the page (user, 2027-01-01).
+LEFT_OFTEN_PCT = 10
+
+
+def left_often() -> pl.Expr:
+    """True for a leaderboard row whose entrant left LEFT_OFTEN_PCT percent or more of the events in Games."""
+    return (100 * pl.col("Events_Left") >= LEFT_OFTEN_PCT * pl.col("Games")).fill_null(False)
+
+
 def order_for_ranking(table: pl.DataFrame, ranking: str) -> pl.DataFrame:
-    """The leaderboard sorted for one ranking, its own columns moved up front."""
+    """The leaderboard sorted for one ranking, its own columns moved up front. A skill ranking counts finished
+    boards only, so Events_Left stands beside the name there (user, 2027-01-01)."""
     rank_column, lead_columns = RANKINGS[ranking]
     identity = ["Player_Name", "Type"]
+    if ranking != "Elo" and "Events_Left" in table.columns:
+        identity.append("Events_Left")
     front = [rank_column, *identity, *[c for c in lead_columns if c != rank_column]]
     rest = [c for c in table.columns if c not in front]
     return sort_by_rank(table.select(*front, *rest), rank_column)
